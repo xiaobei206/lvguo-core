@@ -4253,6 +4253,27 @@ impl Content {
                 return Err(diag("空响应"));
             }
             let root = r.json().map_err(|_| diag("响应格式异常"))?;
+            crate::diagnostics::record("request", "playback.videotab.json_shape", "info",
+                "HTTP 响应已解析为 JSON", serde_json::json!({
+                    "videoId":vid,"attempt":attempt+1,"businessCodeType":diagnostic_value_type(root.get("code").or_else(||root.get("Code")).unwrap_or(&Value::Null)),
+                    "businessCode":root.get("code").or_else(||root.get("Code")).cloned().unwrap_or(Value::Null),
+                    "rootShape":diagnostic_value_shape(&root),"rootKeys":diagnostic_object_keys(&root),
+                    "dataShape":diagnostic_value_shape(&root["data"]),"dataKeys":diagnostic_object_keys(&root["data"])
+                }));
+            crate::diagnostics::record("request", "playback.multi.json_shape", "info",
+                "HTTP 响应已解析为 JSON", serde_json::json!({
+                    "videoId":vid,"attempt":attempt+1,"businessCodeType":diagnostic_value_type(root.get("code").or_else(||root.get("Code")).unwrap_or(&Value::Null)),
+                    "businessCode":root.get("code").or_else(||root.get("Code")).cloned().unwrap_or(Value::Null),
+                    "rootShape":diagnostic_value_shape(&root),"rootKeys":diagnostic_object_keys(&root),
+                    "dataShape":diagnostic_value_shape(&root["data"]),"dataKeys":diagnostic_object_keys(&root["data"])
+                }));
+            crate::diagnostics::record("request", "playback.single.json_shape", "info",
+                "HTTP 响应已解析为 JSON", serde_json::json!({
+                    "videoId":vid,"attempt":attempt+1,"businessCodeType":diagnostic_value_type(root.get("code").or_else(||root.get("Code")).unwrap_or(&Value::Null)),
+                    "businessCode":root.get("code").or_else(||root.get("Code")).cloned().unwrap_or(Value::Null),
+                    "rootShape":diagnostic_value_shape(&root),"rootKeys":diagnostic_object_keys(&root),
+                    "dataShape":diagnostic_value_shape(&root["data"]),"dataKeys":diagnostic_object_keys(&root["data"])
+                }));
             if let Some(code) = root.get("code").or_else(|| root.get("Code")) {
                 if jstr(code) != "0" {
                     return Err(diag(&format!("业务错误码 {}", playback_error_code(code))));
