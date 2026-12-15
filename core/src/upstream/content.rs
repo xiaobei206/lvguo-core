@@ -4093,53 +4093,94 @@ impl Content {
     }
 
     pub async fn play(&self, vid: &str, fresh: bool) -> Result<Vec<Gear>, String> {
+        let started = Instant::now();
+        crate::diagnostics::record("lifecycle", "play.resolve.begin", "info",
+            "开始获取本集播放模型", serde_json::json!({"videoId":vid,"forceFresh":fresh,"configuredRoutes":self.cfg.routes}));
         if !is_digits(vid) {
+            crate::diagnostics::record("error", "play.resolve.validate_vid", "error",
+                "视频编号格式无效", serde_json::json!({"videoId":vid,"numericOnly":true}));
             return Err("视频编号无效".into());
         }
         if fresh {
             self.forget_play(vid);
+            crate::diagnostics::record("cache", "play.cache.invalidate", "debug",
+                "按要求清除播放模型缓存", serde_json::json!({"videoId":vid}));
         } else if let Some(CacheVal::Gears(g)) = self.get_cached(&format!("play|{vid}")) {
+            crate::diagnostics::record("cache", "play.cache.hit", "info",
+                "播放模型命中内存缓存", serde_json::json!({"videoId":vid,"gearCount":g.len(),"definitions":g.iter().map(|x|x.definition.clone()).collect::<Vec<_>>()}));
             return Ok(g);
         }
-
         let mut routes = self.cfg.routes.clone();
+        let mut previous_favorite = String::new();
         if let Some((fav, at)) = self.last_route.lock().unwrap().clone() {
+            previous_favorite = fav.clone();
             if at.elapsed() < Duration::from_secs(600) && routes.contains(&fav) {
                 routes.retain(|r| r != &fav);
                 routes.insert(0, fav);
             }
         }
-
+        crate::diagnostics::record("lifecycle", "play.route.plan", "info",
+            "已确定本次播放线路顺序", serde_json::json!({"videoId":vid,"routeOrder":routes,"previousFavoriteRoute":previous_favorite}));
         let mut failures = Vec::new();
-        for route in routes {
+        for (route_index, route) in routes.into_iter().enumerate() {
+            let route_started = Instant::now();
+            crate::diagnostics::record("lifecycle", "play.route.begin", "info",
+                "开始尝试播放线路", serde_json::json!({"videoId":vid,"route":route,"routeIndex":route_index+1}));
             let res = match route.as_str() {
                 "single" => self.play_single(vid).await,
                 "dynamic" => self.play_multi_model(vid, "player").await,
                 "legacy" => self.play_multi_model(vid, "").await,
                 "videotab" => self.play_video_tab(vid).await,
-                _ => continue,
+                _ => {
+                    crate::diagnostics::record("lifecycle", "play.route.skip", "warn",
+                        "配置中存在未知播放线路，已跳过", serde_json::json!({"videoId":vid,"route":route,"routeIndex":route_index+1}));
+                    continue;
+                }
             };
             match res {
                 Ok(env) => {
+                    crate::diagnostics::record("lifecycle", "play.route.response_shape", "info",
+                        "线路返回播放模型，进入解析阶段", serde_json::json!({"videoId":vid,"route":route,"elapsedMs":route_started.elapsed().as_millis(),"rootType":diagnostic_value_type(&env),"rootKeys":diagnostic_object_keys(&env),"dataType":diagnostic_value_type(&env["data"]),"dataKeys":diagnostic_object_keys(&env["data"])}));
                     match parse_play_gears(&self.http, &env, vid).await {
                         Ok(gears) if has_compatible_gear(&gears) => {
-                            *self.last_route.lock().unwrap() = Some((route, Instant::now()));
+                            crate::diagnostics::record("lifecycle", "play.route.success", "info",
+                                "线路获得可用播放清晰度", serde_json::json!({"videoId":vid,"route":route,"elapsedMs":route_started.elapsed().as_millis(),"gearCount":gears.len(),"selectedDefinitions":gears.iter().map(|g|g.definition.clone()).collect::<Vec<_>>()}));
+                            *self.last_route.lock().unwrap() = Some((route.clone(), Instant::now()));
                             self.put_cached(
                                 format!("play|{vid}"),
                                 CacheVal::Gears(gears.clone()),
                                 Duration::from_secs(60),
                             );
+                            crate::diagnostics::record("cache", "play.cache.store", "debug",
+                                "已缓存本次解析成功的播放模型", serde_json::json!({"videoId":vid,"route":route,"gearCount":gears.len(),"ttlSeconds":60}));
+                            crate::diagnostics::record("lifecycle", "play.resolve.success", "info",
+                                "播放模型解析完成", serde_json::json!({"videoId":vid,"elapsedMs":started.elapsed().as_millis(),"route":route,"gearCount":gears.len()}));
                             return Ok(gears);
                         }
-                        Ok(_) => failures.push(format!("{route}: 清晰度筛选：无兼容源")),
-                        Err(e) => failures.push(format!("{route}: 模型解析：{e}")),
+                        Ok(gears) => {
+                            let detail = format!("{route}: 清晰度筛选：无兼容源");
+                            crate::diagnostics::record("model", "play.route.no_compatible_gear", "error",
+                                "该线路解析出候选，但兼容性筛选未通过", serde_json::json!({"videoId":vid,"route":route,"candidateCount":gears.len(),"candidates":gears.iter().map(|g|serde_json::json!({"definition":g.definition,"codec":g.codec,"width":g.width,"height":g.height,"encrypted":g.encrypted,"hasSpadeA":!g.spade_a.is_empty()})).collect::<Vec<_>>(),"elapsedMs":route_started.elapsed().as_millis()}));
+                            failures.push(detail);
+                        }
+                        Err(e) => {
+                            crate::diagnostics::record("model", "play.route.parse_error", "error",
+                                "播放模型解析失败，继续尝试下一线路", serde_json::json!({"videoId":vid,"route":route,"error":diagnostic_error_text(&e),"elapsedMs":route_started.elapsed().as_millis()}));
+                            failures.push(format!("{route}: 模型解析：{e}"));
+                        }
                     }
                 }
-                Err(e) => failures.push(format!("{route}: {e}")),
+                Err(e) => {
+                    crate::diagnostics::record("lifecycle", "play.route.error", "error",
+                        "播放线路调用失败", serde_json::json!({"videoId":vid,"route":route,"error":diagnostic_error_text(&e),"elapsedMs":route_started.elapsed().as_millis()}));
+                    failures.push(format!("{route}: {e}"));
+                }
             }
         }
-
-        Err(if failures.is_empty() { "没有已配置的可识别播放线路".into() } else { failures.join("；") })
+        let detail = if failures.is_empty() { "没有已配置的可识别播放线路".to_string() } else { failures.join("；") };
+        crate::diagnostics::record("error", "play.resolve.failed", "error",
+            "所有播放线路均未获得可用模型", serde_json::json!({"videoId":vid,"elapsedMs":started.elapsed().as_millis(),"failures":failures}));
+        Err(detail)
     }
 
     async fn play_single(&self, vid: &str) -> Result<Value, String> {
@@ -4164,14 +4205,42 @@ impl Content {
 
             let p = mini_reel_v5_query(&d, profile);
             let signer = PlaybackSigner::new(&d.device_id, &profile.version_name).map_err(|_| "签名器初始化失败")?;
-            let signed = signer.sign_mobile_v5(&endpoint, &p, Some(&gz_bytes), now_ms(), None).map_err(|_| "请求签名失败")?;
+            let signed = signer.sign_mobile_v5(&endpoint, &p, Some(&gz_bytes), now_ms(), None).map_err(|e| {
+                crate::diagnostics::record("request", "playback.single.sign", "error", "单集播放请求签名失败",
+                    serde_json::json!({"videoId":vid,"attempt":attempt+1,"endpoint":diagnostic_endpoint_summary(&endpoint),"profile":diagnostic_profile(profile),"error":diagnostic_error_text(&e.to_string())}));
+                "请求签名失败"
+            })?;
+            crate::diagnostics::record("identity", "playback.identity.profile", "info",
+                "单集播放使用的设备身份与客户端配置", serde_json::json!({"videoId":vid,"attempt":attempt+1,"profile":diagnostic_profile(profile),"identity":diagnostic_identity_facts(&d)}));
+            crate::diagnostics::record("request", "playback.single.request", "info",
+                "即将发送单集播放模型请求", serde_json::json!({
+                    "videoId":vid,"attempt":attempt+1,"method":"POST","configuredEndpoint":diagnostic_endpoint_summary(&endpoint),
+                    "signedEndpoint":diagnostic_endpoint_summary(&signed.url),"signer":"mobile_v5",
+                    "payloadEncoding":"gzip+json","requestBodyBytes":gz_bytes.len(),
+                    "requestBodySha256":crate::diagnostics::fingerprint_bytes(&gz_bytes),
+                    "queryParamCount":p.len(),"profile":diagnostic_profile(profile)
+                }));
             let mut h = vec![
                 ("User-Agent".into(), profile.ua.clone()),
                 ("Accept".into(), "application/json".into()),
                 ("Content-Encoding".into(), "gzip".into()),
             ];
             h.extend(signed.headers);
-            let r = do_request(&self.http, "POST", &signed.url, &h, Some(&gz_bytes)).await.map_err(|_| "网络请求失败")?;
+            let req_started = Instant::now();
+            let r = match do_request(&self.http, "POST", &signed.url, &h, Some(&gz_bytes)).await {
+                Ok(v) => v,
+                Err(e) => {
+                    crate::diagnostics::record("request", "playback.single.response", "error", "单集播放 HTTP 请求失败",
+                        serde_json::json!({"videoId":vid,"attempt":attempt+1,"method":"POST","endpoint":diagnostic_endpoint_summary(&endpoint),"error":diagnostic_error_text(&e.to_string()),"elapsedMs":req_started.elapsed().as_millis()}));
+                    return Err("网络请求失败".to_string());
+                }
+            };
+            crate::diagnostics::record("request", "playback.single.response", if r.status==200 {"info"} else {"error"},
+                "单集播放模型 HTTP 响应已接收", serde_json::json!({
+                    "videoId":vid,"attempt":attempt+1,"method":"POST","endpoint":diagnostic_endpoint_summary(&endpoint),
+                    "httpStatus":r.status,"responseBytes":r.body.len(),"responseIsEmpty":r.body.iter().all(|b|b.is_ascii_whitespace()),
+                    "responseSha256":crate::diagnostics::fingerprint_bytes(&r.body),"elapsedMs":req_started.elapsed().as_millis()
+                }));
             let diag = |stage: &str| format!("{stage} (HTTP {}, {} bytes)", r.status, r.body.len());
             if r.status != 200 {
                 return Err(diag("HTTP 非成功响应"));
@@ -4184,6 +4253,27 @@ impl Content {
                 return Err(diag("空响应"));
             }
             let root = r.json().map_err(|_| diag("响应格式异常"))?;
+            crate::diagnostics::record("request", "playback.videotab.json_shape", "info",
+                "HTTP 响应已解析为 JSON", serde_json::json!({
+                    "videoId":vid,"attempt":attempt+1,"businessCodeType":diagnostic_value_type(root.get("code").or_else(||root.get("Code")).unwrap_or(&Value::Null)),
+                    "businessCode":root.get("code").or_else(||root.get("Code")).cloned().unwrap_or(Value::Null),
+                    "rootShape":diagnostic_value_shape(&root),"rootKeys":diagnostic_object_keys(&root),
+                    "dataShape":diagnostic_value_shape(&root["data"]),"dataKeys":diagnostic_object_keys(&root["data"])
+                }));
+            crate::diagnostics::record("request", "playback.multi.json_shape", "info",
+                "HTTP 响应已解析为 JSON", serde_json::json!({
+                    "videoId":vid,"attempt":attempt+1,"businessCodeType":diagnostic_value_type(root.get("code").or_else(||root.get("Code")).unwrap_or(&Value::Null)),
+                    "businessCode":root.get("code").or_else(||root.get("Code")).cloned().unwrap_or(Value::Null),
+                    "rootShape":diagnostic_value_shape(&root),"rootKeys":diagnostic_object_keys(&root),
+                    "dataShape":diagnostic_value_shape(&root["data"]),"dataKeys":diagnostic_object_keys(&root["data"])
+                }));
+            crate::diagnostics::record("request", "playback.single.json_shape", "info",
+                "HTTP 响应已解析为 JSON", serde_json::json!({
+                    "videoId":vid,"attempt":attempt+1,"businessCodeType":diagnostic_value_type(root.get("code").or_else(||root.get("Code")).unwrap_or(&Value::Null)),
+                    "businessCode":root.get("code").or_else(||root.get("Code")).cloned().unwrap_or(Value::Null),
+                    "rootShape":diagnostic_value_shape(&root),"rootKeys":diagnostic_object_keys(&root),
+                    "dataShape":diagnostic_value_shape(&root["data"]),"dataKeys":diagnostic_object_keys(&root["data"])
+                }));
             if let Some(code) = root.get("code").or_else(|| root.get("Code")) {
                 if jstr(code) != "0" {
                     return Err(diag(&format!("业务错误码 {}", playback_error_code(code))));
@@ -4247,14 +4337,44 @@ impl Content {
 
             let p = mini_reel_v5_query(&d, profile);
             let signer = PlaybackSigner::new(&d.device_id, &profile.version_name).map_err(|_| "签名器初始化失败")?;
-            let signed = signer.sign_mobile_v5(&endpoint, &p, Some(&gz_bytes), now_ms(), None).map_err(|_| "请求签名失败")?;
+            let signed = signer.sign_mobile_v5(&endpoint, &p, Some(&gz_bytes), now_ms(), None).map_err(|e| {
+                crate::diagnostics::record("request", "playback.multi.sign", "error", "多模型播放请求签名失败",
+                    serde_json::json!({"videoId":vid,"attempt":attempt+1,"scene":eff_scene,"endpoint":diagnostic_endpoint_summary(&endpoint),"profile":diagnostic_profile(profile),"error":e.to_string()}));
+                "请求签名失败"
+            })?;
+            crate::diagnostics::record("identity", "playback.identity.profile", "info",
+                "多模型播放使用的设备身份与客户端配置", serde_json::json!({"videoId":vid,"attempt":attempt+1,"route":if eff_scene.is_empty() {"legacy"} else {"dynamic"},"profile":diagnostic_profile(profile),"identity":diagnostic_identity_facts(&d)}));
+            crate::diagnostics::record("request", "playback.multi.request", "info",
+                "即将发送多模型播放请求", serde_json::json!({
+                    "videoId":vid,"attempt":attempt+1,"method":"POST","route":if eff_scene.is_empty() {"legacy"} else {"dynamic"},
+                    "scene":eff_scene,"configuredEndpoint":diagnostic_endpoint_summary(&endpoint),
+                    "signedEndpoint":diagnostic_endpoint_summary(&signed.url),"signer":"mobile_v5",
+                    "payloadEncoding":"gzip+json","requestBodyBytes":gz_bytes.len(),
+                    "requestBodySha256":crate::diagnostics::fingerprint_bytes(&gz_bytes),
+                    "queryParamCount":p.len(),"profile":diagnostic_profile(profile)
+                }));
             let mut h = vec![
                 ("User-Agent".into(), profile.ua.clone()),
                 ("Accept".into(), "application/json".into()),
                 ("Content-Encoding".into(), "gzip".into()),
             ];
             h.extend(signed.headers);
-            let r = do_request(&self.http, "POST", &signed.url, &h, Some(&gz_bytes)).await.map_err(|_| "网络请求失败")?;
+            let req_started = Instant::now();
+            let r = match do_request(&self.http, "POST", &signed.url, &h, Some(&gz_bytes)).await {
+                Ok(v) => v,
+                Err(e) => {
+                    crate::diagnostics::record("request", "playback.multi.response", "error", "多模型播放 HTTP 请求失败",
+                        serde_json::json!({"videoId":vid,"attempt":attempt+1,"route":if eff_scene.is_empty() {"legacy"} else {"dynamic"},"method":"POST","endpoint":diagnostic_endpoint_summary(&endpoint),"error":e.to_string(),"elapsedMs":req_started.elapsed().as_millis()}));
+                    return Err(format!("网络请求失败: {e}"));
+                }
+            };
+            crate::diagnostics::record("request", "playback.multi.response", if r.status==200 {"info"} else {"error"},
+                "多模型播放 HTTP 响应已接收", serde_json::json!({
+                    "videoId":vid,"attempt":attempt+1,"route":if eff_scene.is_empty() {"legacy"} else {"dynamic"},"method":"POST",
+                    "endpoint":diagnostic_endpoint_summary(&endpoint),"httpStatus":r.status,
+                    "responseBytes":r.body.len(),"responseIsEmpty":r.body.iter().all(|b|b.is_ascii_whitespace()),
+                    "responseSha256":crate::diagnostics::fingerprint_bytes(&r.body),"elapsedMs":req_started.elapsed().as_millis()
+                }));
             let diag = |stage: &str| format!("{stage} (HTTP {}, {} bytes)", r.status, r.body.len());
             if r.status != 200 {
                 return Err(diag("HTTP 非成功响应"));
@@ -4311,7 +4431,19 @@ impl Content {
             let signer = PlaybackSigner::new(&d.device_id, &profile.version_name).map_err(|_| "签名器初始化失败")?;
             let signed = signer
                 .sign_mobile_v5(endpoint, &p, None, now_ms(), None)
-                .map_err(|_| "请求签名失败")?;
+                .map_err(|e| {
+                    crate::diagnostics::record("request", "playback.videotab.sign", "error", "video_tab 播放请求签名失败",
+                        serde_json::json!({"videoId":vid,"attempt":attempt+1,"endpoint":diagnostic_endpoint_summary(endpoint),"profile":diagnostic_profile(profile),"error":e.to_string()}));
+                    "请求签名失败"
+                })?;
+            crate::diagnostics::record("identity", "playback.identity.profile", "info",
+                "video_tab 播放使用的设备身份与客户端配置", serde_json::json!({"videoId":vid,"attempt":attempt+1,"profile":diagnostic_profile(profile),"identity":diagnostic_identity_facts(&d)}));
+            crate::diagnostics::record("request", "playback.videotab.request", "info",
+                "即将发送 video_tab 播放模型请求", serde_json::json!({
+                    "videoId":vid,"attempt":attempt+1,"method":"GET","configuredEndpoint":diagnostic_endpoint_summary(endpoint),
+                    "signedEndpoint":diagnostic_endpoint_summary(&signed.url),"signer":"mobile_v5",
+                    "queryParamCount":p.len(),"payloadPresent":false,"profile":diagnostic_profile(profile)
+                }));
             let mut h = vec![
                 ("User-Agent".into(), profile.ua.clone()),
                 ("Accept".into(), "application/json".into()),
@@ -4322,7 +4454,21 @@ impl Content {
                 }
                 h.push((k, v));
             }
-            let r = do_request(&self.http, "GET", &signed.url, &h, None).await.map_err(|_| "网络请求失败")?;
+            let req_started = Instant::now();
+            let r = match do_request(&self.http, "GET", &signed.url, &h, None).await {
+                Ok(v) => v,
+                Err(e) => {
+                    crate::diagnostics::record("request", "playback.videotab.response", "error", "video_tab HTTP 请求失败",
+                        serde_json::json!({"videoId":vid,"attempt":attempt+1,"method":"GET","endpoint":diagnostic_endpoint_summary(endpoint),"error":diagnostic_error_text(&e.to_string()),"elapsedMs":req_started.elapsed().as_millis()}));
+                    return Err("网络请求失败".to_string());
+                }
+            };
+            crate::diagnostics::record("request", "playback.videotab.response", if r.status==200 {"info"} else {"error"},
+                "video_tab 播放模型 HTTP 响应已接收", serde_json::json!({
+                    "videoId":vid,"attempt":attempt+1,"method":"GET","endpoint":diagnostic_endpoint_summary(endpoint),
+                    "httpStatus":r.status,"responseBytes":r.body.len(),"responseIsEmpty":r.body.iter().all(|b|b.is_ascii_whitespace()),
+                    "responseSha256":crate::diagnostics::fingerprint_bytes(&r.body),"elapsedMs":req_started.elapsed().as_millis()
+                }));
             let diag = |stage: &str| format!("{stage} (HTTP {}, {} bytes)", r.status, r.body.len());
             if r.status != 200 {
                 return Err(diag("HTTP 非成功响应"));
@@ -4809,16 +4955,189 @@ fn playback_error_code_redacts_untrusted_values() {
     assert_eq!(playback_error_code(&serde_json::json!("secret-url")), "非数值");
 }
 
+fn diagnostic_value_type(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+fn diagnostic_object_keys(v: &Value) -> Vec<String> {
+    v.as_object().map(|m| m.keys().cloned().collect()).unwrap_or_default()
+}
+
+fn diagnostic_value_shape(v: &Value) -> Value {
+    use serde_json::json;
+    let mut shape = json!({"type":diagnostic_value_type(v)});
+    match v {
+        Value::Object(m) => {
+            shape["keyCount"] = json!(m.len());
+            shape["keys"] = json!(m.keys().collect::<Vec<_>>());
+        }
+        Value::Array(a) => {
+            shape["length"] = json!(a.len());
+            shape["elementTypes"] = json!(a.iter().take(24).map(diagnostic_value_type).collect::<Vec<_>>());
+        }
+        Value::String(s) => {
+            shape["length"] = json!(s.len());
+            shape["sha256"] = json!(crate::diagnostics::fingerprint_text(s));
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+    shape
+}
+
+fn diagnostic_value_snapshot(v: &Value, key_hint: &str, depth: usize) -> Value {
+    use serde_json::json;
+    let lower = key_hint.to_ascii_lowercase();
+    if lower == "spade_a" || lower == "spadea" || lower.contains("raw_key") || lower == "key"
+        || lower == "key_bytes" || lower.contains("key_material") || lower == "clear_key"
+        || lower == "aes_key" || lower == "decryption_key" {
+        let raw = v.as_str().unwrap_or("");
+        return json!({
+            "omittedSensitiveMaterial": true,
+            "present": !raw.is_empty(),
+            "length": raw.len(),
+            "sha256": crate::diagnostics::fingerprint_text(raw)
+        });
+    }
+    if lower.contains("cookie") || lower.contains("authorization") || lower == "token"
+        || lower.ends_with("_token") || lower.contains("signature") || lower == "x-ss-stub"
+        || lower == "sign" || lower.ends_with("_sign") || lower.contains("password")
+    {
+        let raw = v.as_str().unwrap_or("");
+        return json!({
+            "credentialValueOmitted": true,
+            "present": !raw.is_empty(),
+            "length": raw.len(),
+            "sha256": crate::diagnostics::fingerprint_text(raw)
+        });
+    }
+    if depth >= 9 {
+        return json!({"truncated":true,"reason":"max-depth","valueType":diagnostic_value_type(v)});
+    }
+    match v {
+        Value::Object(m) => {
+            let mut out = serde_json::Map::new();
+            out.insert("__keyCount".to_string(), json!(m.len()));
+            for (k, value) in m.iter().take(250) {
+                let lk = k.to_ascii_lowercase();
+                if (lk == "url" || lk.ends_with("_url") || lk.ends_with("url") || lk == "fallback_api")
+                    && value.is_string()
+                {
+                    out.insert(k.clone(), diagnostic_endpoint_summary(value.as_str().unwrap_or("")));
+                } else {
+                    out.insert(k.clone(), diagnostic_value_snapshot(value, k, depth + 1));
+                }
+            }
+            if m.len() > 250 { out.insert("__omittedKeyCount".into(), json!(m.len() - 250)); }
+            Value::Object(out)
+        }
+        Value::Array(a) => {
+            let rows: Vec<Value> = a.iter().take(80)
+                .map(|item| diagnostic_value_snapshot(item, key_hint, depth + 1)).collect();
+            json!({"__arrayLength":a.len(),"items":rows,"__omittedItemCount":a.len().saturating_sub(rows.len())})
+        }
+        Value::String(s) if s.len() > 4096 => json!({
+            "__stringTruncated":true,"length":s.len(),
+            "sha256":crate::diagnostics::fingerprint_text(s),
+            "preview":s.chars().take(256).collect::<String>()
+        }),
+        _ => v.clone(),
+    }
+}
+
+pub(crate) fn diagnostic_error_text(raw: &str) -> String {
+    // 保留可用于定位的错误文本，但不把可能包含签名 URL 的 query 值写进诊断。
+    if let Some(qpos) = raw.find("://") {
+        if let Some(query) = raw[qpos..].find('?') {
+            let abs = qpos + query;
+            let suffix = &raw[abs..];
+            if let Some(end) = suffix.find(|c: char| c.is_whitespace() || c == ')' || c == '"' || c == '\'') {
+                return format!("{}?query=<omitted>{}", &raw[..abs], &suffix[end..]);
+            }
+            return format!("{}?query=<omitted>", &raw[..abs]);
+        }
+    }
+    raw.to_string()
+}
+
+fn diagnostic_endpoint_summary(raw: &str) -> Value {
+    use serde_json::json;
+    match url::Url::parse(raw) {
+        Ok(u) => json!({
+            "scheme":u.scheme(),"host":u.host_str().unwrap_or(""),"port":u.port(),
+            "path":u.path(),"queryPresent":u.query().is_some(),
+            "queryLength":u.query().map(str::len).unwrap_or(0),
+            "queryKeys":u.query_pairs().map(|(k,_)|k.into_owned()).collect::<Vec<_>>()
+        }),
+        Err(e) => json!({"configuredLength":raw.len(),"configuredSha256":crate::diagnostics::fingerprint_text(raw),"absoluteUrl":false,"parseError":e.to_string()}),
+    }
+}
+
+fn diagnostic_identity_facts(device: &MiniReelDevice) -> Value {
+    serde_json::json!({
+        "deviceId":device.device_id,
+        "deviceIdLength":device.device_id.len(),
+        "deviceIdSha256":crate::diagnostics::fingerprint_text(&device.device_id),
+        "installId":device.install_id,
+        "installIdLength":device.install_id.len(),
+        "installIdSha256":crate::diagnostics::fingerprint_text(&device.install_id),
+        "cdid":device.cdid,
+        "cdidLength":device.cdid.len(),
+        "cdidSha256":crate::diagnostics::fingerprint_text(&device.cdid),
+        "openudid":device.openudid,
+        "openudidLength":device.openudid.len(),
+        "egdi":device.egdi,
+        "profileVersion":device.profile_version
+    })
+}
+
+fn diagnostic_profile(profile: &DeviceProfile) -> Value {
+    serde_json::json!({
+        "versionCode":profile.version_code,"versionName":profile.version_name,
+        "deviceBrand":profile.device_brand,"deviceManufacturer":profile.device_manufacturer,
+        "deviceType":profile.device_type,"osVersion":profile.os_version,"osApi":profile.os_api,
+        "channel":profile.channel,"resolution":profile.resolution,"dpi":profile.dpi,
+        "romVersion":profile.rom_version,"userAgent":profile.ua
+    })
+}
+
 async fn parse_play_gears(http: &Client, response: &Value, vid: &str) -> Result<Vec<Gear>, String> {
+    crate::diagnostics::record("model", "play.model.response_shape", "info",
+        "开始分析服务器播放模型结构", serde_json::json!({
+            "videoId":vid,"rootShape":diagnostic_value_shape(response),
+            "dataShape":diagnostic_value_shape(&response["data"]),
+            "videoModelDataShape":diagnostic_value_shape(&response["data"]["video_model_data"]),
+            "requestedVideoNodeShape":diagnostic_value_shape(&response["data"][vid]),
+            "rootKeys":diagnostic_object_keys(response),
+            "dataKeys":diagnostic_object_keys(&response["data"])
+        }));
+    crate::diagnostics::record("model", "play.model.payload_snapshot", "debug",
+        "记录受限的播放响应字段值快照（URL 查询值、凭证字段和原始密钥材料除外）",
+        serde_json::json!({
+            "videoId":vid,
+            "response":diagnostic_value_snapshot(response,"",0)
+        }));
     let mut data = &response["data"];
     let vmd = object_or_json(&data["video_model_data"]);
     let data_owned;
     if let Some(m) = vmd {
+        crate::diagnostics::record("model", "play.model.video_model_data.unwrap", "debug",
+            "video_model_data 可作为对象解析", serde_json::json!({"videoId":vid,"dataKeys":diagnostic_object_keys(&m)}));
         data_owned = m;
         data = &data_owned;
+    } else {
+        crate::diagnostics::record("model", "play.model.video_model_data.unwrap", "debug",
+            "video_model_data 不是可识别的对象/JSON 字符串", serde_json::json!({"videoId":vid,"shape":diagnostic_value_shape(&data["video_model_data"])}));
     }
     let node = &data[vid];
-    let mut model = play_model(&node["video_model"]);
+    let node_model = play_model(&node["video_model"]);
+    let mut model = node_model;
     if model.is_none() && !node["video_list"].is_null() {
         model = node.as_object().map(|_| node.clone());
     }
@@ -4828,22 +5147,85 @@ async fn parse_play_gears(http: &Client, response: &Value, vid: &str) -> Result<
     if model.is_none() && !data["video_list"].is_null() {
         model = data.as_object().map(|_| data.clone());
     }
-    let model = model.ok_or_else(|| "播放节点为空".to_string())?;
+    let model = match model {
+        Some(v) => v,
+        None => {
+            crate::diagnostics::record("model", "play.model.locate", "error",
+                "播放响应中没有识别到可用的 video_model/video_list 节点", serde_json::json!({
+                    "videoId":vid,"nodeShape":diagnostic_value_shape(node),
+                    "videoModelShape":diagnostic_value_shape(&node["video_model"]),
+                    "videoListShape":diagnostic_value_shape(&node["video_list"]),
+                    "dataShape":diagnostic_value_shape(data),
+                    "dataKeys":diagnostic_object_keys(data)
+                }));
+            return Err("播放节点为空".to_string());
+        }
+    };
+    let raw_rows = play_rows(&model["video_list"]);
+    crate::diagnostics::record("model", "play.model.video_list", "info",
+        "已定位播放模型候选列表", serde_json::json!({
+            "videoId":vid,"modelKeys":diagnostic_object_keys(&model),
+            "videoListShape":diagnostic_value_shape(&model["video_list"]),
+            "rowCount":raw_rows.len(),
+            "firstRows":raw_rows.iter().take(12).map(diagnostic_value_shape).collect::<Vec<_>>(),
+            "fallbackApiPresent":!extract_fallback_api(&model["fallback_api"]).is_empty(),
+            "encryptInfoShape":diagnostic_value_shape(&raw_rows.first().cloned().unwrap_or(Value::Null)["encrypt_info"])
+        }));
     let direct = parse_play_gear_rows(&model, &[]);
+    crate::diagnostics::record("model", "play.model.direct_parse", if direct.is_empty() {"error"} else {"info"},
+        "直连播放候选解析完成", serde_json::json!({
+            "videoId":vid,"inputRows":raw_rows.len(),"parsedGearCount":direct.len(),
+            "gears":direct.iter().map(|g|serde_json::json!({
+                "definition":g.definition,"codec":g.codec,"width":g.width,"height":g.height,
+                "size":g.size,"encrypted":g.encrypted,"spadeAPresent":!g.spade_a.is_empty(),
+                "spadeALength":g.spade_a.len(),"spadeASha256":crate::diagnostics::fingerprint_text(&g.spade_a),
+                "mainUrl":diagnostic_endpoint_summary(&g.main_url),"backupUrl":diagnostic_endpoint_summary(&g.backup_url),
+                "backupUrlCount":g.backup_urls.len()
+            })).collect::<Vec<_>>()
+        }));
     let mut fallback_gears = Vec::new();
     let fb_api = extract_fallback_api(&model["fallback_api"]);
     if !fb_api.is_empty() {
-        if let Ok((inner, seed)) = fetch_compatible_fallback(http, &fb_api).await {
-            fallback_gears = parse_play_gear_rows(&inner, &seed);
-        } else if direct.is_empty() {
-            return Err("播放 fallback 取源失败".into());
+        crate::diagnostics::record("model", "play.model.fallback.begin", "info",
+            "播放模型带有 fallback API，开始尝试", serde_json::json!({"videoId":vid,"fallback":diagnostic_endpoint_summary(&fb_api)}));
+        match fetch_compatible_fallback(http, &fb_api).await {
+            Ok((inner, seed)) => {
+                crate::diagnostics::record("model", "play.model.fallback.response", "info",
+                    "fallback API 返回成功", serde_json::json!({
+                        "videoId":vid,"responseShape":diagnostic_value_shape(&inner),
+                        "responseKeys":diagnostic_object_keys(&inner),
+                        "seedLength":seed.len(),"seedSha256":crate::diagnostics::fingerprint_bytes(&seed)
+                    }));
+                fallback_gears = parse_play_gear_rows(&inner, &seed);
+                crate::diagnostics::record("model", "play.model.fallback.parse", if fallback_gears.is_empty() {"warn"} else {"info"},
+                    "fallback 播放候选解析完成", serde_json::json!({"videoId":vid,"gearCount":fallback_gears.len()}));
+            }
+            Err(e) => {
+                crate::diagnostics::record("model", "play.model.fallback.error", if direct.is_empty() {"error"} else {"warn"},
+                    "fallback API 获取失败", serde_json::json!({"videoId":vid,"fallback":diagnostic_endpoint_summary(&fb_api),"error":e,"directGearCount":direct.len()}));
+                if direct.is_empty() {
+                    return Err("播放 fallback 取源失败".into());
+                }
+            }
         }
+    } else {
+        crate::diagnostics::record("model", "play.model.fallback.skip", "debug",
+            "模型未提供可识别的 fallback API", serde_json::json!({"videoId":vid}));
     }
     let mut out = merge_play_gears(direct, fallback_gears);
+    let before_codec_filter = out.len();
     if has_compatible_gear(&out) {
         out.retain(|g| !is_bytevc2_codec(&g.codec));
     }
+    crate::diagnostics::record("model", "play.model.compatibility_filter", if out.is_empty() {"error"} else {"info"},
+        "候选合并和兼容性过滤完成", serde_json::json!({
+            "videoId":vid,"beforeCodecFilter":before_codec_filter,"afterCodecFilter":out.len(),
+            "compatibleGearPresent":has_compatible_gear(&out),
+            "gears":out.iter().map(|g|serde_json::json!({"definition":g.definition,"codec":g.codec,"width":g.width,"height":g.height,"encrypted":g.encrypted,"spadeAPresent":!g.spade_a.is_empty(),"spadeALength":g.spade_a.len(),"spadeASha256":crate::diagnostics::fingerprint_text(&g.spade_a)})).collect::<Vec<_>>()
+        }));
     if out.is_empty() {
+        crate::diagnostics::record("model", "play.model.empty", "error",
+            "模型没有留下可用播放候选", serde_json::json!({"videoId":vid,"inputRows":raw_rows.len(),"directGearCount":before_codec_filter,"fallbackPresent":!fb_api.is_empty()}));
         return Err("播放模型没有直连视频列表".into());
     }
     Ok(out)

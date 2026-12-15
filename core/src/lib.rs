@@ -8,6 +8,7 @@
 pub mod accounts;
 pub mod cenc;
 pub mod config;
+pub mod diagnostics;
 pub mod downloader;
 pub mod fast_dns;
 pub mod http_server;

@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="dark light"><title>绿果 · 深度播放诊断工作台</title><link rel="stylesheet" href="/pc/diagnostics.css"></head>
+<body>
+<header class="topbar"><div class="brand"><span class="mark">LV</span><div><strong>深度播放诊断工作台</strong><small>LVGUO CORE · EPISODE 31 INVESTIGATION</small></div></div>
+<div class="top-actions"><span class="live"><i></i><b id="captureLabel">采集中</b></span><button id="toggleCapture" class="btn primary">暂停采集</button><button id="copySession" class="btn">复制会话 ID</button><button id="pauseRefresh" class="btn">暂停刷新</button><button id="refresh" class="btn">立即刷新</button><a class="btn" href="/" target="_blank" rel="noopener">打开绿果主界面 ↗</a></div></header>
+<section class="summary">
+<div class="metric"><small>事件总数（内存环形缓冲）</small><strong id="totalCount">0</strong><span id="seqRange">等待核心事件</span></div>
+<div class="metric"><small>最新事件序号</small><strong id="latestSeq">—</strong><span>跨页面保留，退出进程后清空</span></div>
+<div class="metric"><small>诊断版本 / 运行环境</small><strong id="runtimeLabel">读取中</strong><span id="runtimeSub">先开启采集，再播放目标剧集</span></div>
+<div class="metric"><small>当前视图</small><strong id="visibleCount">0</strong><span id="viewLabel">显示全部分类</span></div></section>
+<main class="layout">
+<aside class="sidebar panel"><div class="section-title"><div><b>采集分类</b><small>可按类别独立启停</small></div><button id="allOn" class="text-btn">全开</button></div>
+<div id="categoryList" class="category-list"></div><div class="sidebar-tools"><button id="allOff" class="btn ghost">全关分类</button><button id="onlyErrors" class="btn ghost">只看错误</button></div>
+<div class="capture-note"><b>采集范围</b><p>保存核心实际产生的结构化事件、完整错误文本、字段路径、长度、状态码、解析阶段和非敏感指纹。不会记录原始登录凭证、签名秘密或可直接用于解密的原始密钥。</p></div></aside>
+<section class="center panel"><div class="section-title feed-title"><div><b>实时事件流</b><small id="pollState">连接本机 Core</small></div><div class="inline-actions"><button id="loadFull" class="btn">读取全部缓存</button><button id="clear" class="btn danger-ghost">清空日志</button></div></div>
+<div class="filters"><input id="search" type="search" placeholder="搜索阶段、错误、字段名、事件详情…" autocomplete="off"><select id="levelFilter"><option value="">全部级别</option><option value="error">ERROR</option><option value="warn">WARN</option><option value="info">INFO</option><option value="debug">DEBUG</option></select><select id="categoryFilter"><option value="">全部分类</option></select></div>
+<div class="table-wrap"><table><thead><tr><th>序号 / 时间</th><th>分类</th><th>级别</th><th>阶段</th><th>事件 / 结果</th></tr></thead><tbody id="eventRows"><tr><td colspan="5" class="empty">等待事件。保持本页面打开，在另一个标签页播放目标第 31 集。</td></tr></tbody></table></div>
+<div class="bottomline"><span id="bufferLabel">内存缓冲上限 20,000 条</span><button id="copyFiltered" class="text-btn">复制当前结果</button><button id="exportJson" class="text-btn">导出 JSON</button><button id="exportMd" class="text-btn">导出 Markdown</button><button id="exportTxt" class="text-btn">导出 TXT</button></div></section>
+<aside class="detail panel"><div class="section-title"><div><b>事件详情</b><small id="detailSub">选择左侧任意事件查看完整字段</small></div><button id="copyEvent" class="btn">复制此条</button></div>
+<div id="detailBody" class="detail-body"><div class="detail-empty"><span>⌁</span><b>尚未选择事件</b><p>点击事件列表中的任意行，可查看时间戳、阶段、字段路径和完整结构化详情。</p></div></div>
+<div class="detail-footer"><button id="copyCategory" class="btn ghost">复制此分类</button><button id="copyErrors" class="btn ghost">复制全部错误</button></div></aside></main>
+<footer>深度诊断专用构建 · 页面查看本机 Core 的诊断事件 · 日志仅存内存，导出由用户主动触发</footer><script src="/pc/diagnostics.js"></script></body></html>

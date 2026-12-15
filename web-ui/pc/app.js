@@ -3045,8 +3045,80 @@
 
   // ------------------------------------------------------------ 播放器（全屏沉浸）
   var rep = new LV.Reporter(), PL = null, afterPlayer = null, OPENING = null, seasonsCache = new Map();
+  // 深度诊断：直接通过 Core 通用 RPC 写入共享内存环形缓冲。只记录字段与 URL 结构，不记查询参数值。
+  function tracePlaybackDiagnostic(category, stage, level, message, details) {
+    try {
+      fetch('/api/call', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'diagnostics.push', params: {
+          category: category, stage: stage, level: level, message: message,
+          details: details || {}
+        } }), keepalive: true
+      }).catch(function () {});
+    } catch (_) {}
+  }
+  function diagnosticMediaUrl(raw) {
+    try {
+      var u = new URL(String(raw || ''), location.href);
+      return { valid: true, origin: u.origin, path: u.pathname, queryPresent: !!u.search,
+        queryLength: u.search.length, queryKeys: Array.from(u.searchParams.keys()) };
+    } catch (e) {
+      return { valid: false, length: String(raw || '').length, error: String(e && e.message || e) };
+    }
+  }
+  function diagnosticVideoRanges(media) {
+    var out = [];
+    try { for (var i = 0; i < Math.min(media.buffered.length, 12); i++) out.push({ start: media.buffered.start(i), end: media.buffered.end(i) }); } catch (_) {}
+    return out;
+  }
+  function diagnosticPlayerEnv() {
+    return {
+      userAgent: navigator.userAgent, platform: navigator.platform, language: navigator.language,
+      hardwareConcurrency: navigator.hardwareConcurrency || null, deviceMemoryGiB: navigator.deviceMemory || null,
+      online: navigator.onLine, cookieEnabled: navigator.cookieEnabled,
+      screen: { width: screen.width, height: screen.height, pixelRatio: window.devicePixelRatio || 1 },
+      visibility: document.visibilityState
+    };
+  }
+  function diagnosticPlayInfoSummary(r) {
+    return {
+      resultType: r == null ? String(r) : typeof r, hasSrc: !!(r && r.src),
+      src: diagnosticMediaUrl(r && r.src), definition: r && r.definition || '',
+      codec: r && r.codec || '', width: r && r.width || 0, height: r && r.height || 0,
+      responseKeys: r && typeof r === 'object' ? Object.keys(r) : [],
+      gearCount: r && Array.isArray(r.gears) ? r.gears.length : 0,
+      gears: r && Array.isArray(r.gears) ? r.gears.map(function (g) {
+        return { definition: g.definition || '', codec: g.codec || '', width: g.width || 0,
+          height: g.height || 0, short: g.short || 0, size: g.size || 0,
+          encrypted: !!g.encrypted, spadeAPresent: !!g.spadeAPresent,
+          spadeALength: g.spadeALength || 0, mainUrl: diagnosticMediaUrl(g.mainUrl || g.src || ''),
+          backupCount: Array.isArray(g.backupUrls) ? g.backupUrls.length : (g.backupUrl ? 1 : 0) };
+      }) : []
+    };
+  }
   // Cache successful source discovery briefly; recovery bypasses this cache to force a fresh model.
-  function playInfo(vid, q, force, online) { return api('/api/play', { query: { vid: vid, q: q, fresh: force ? '1' : undefined, online: online ? '1' : undefined }, ttl: (force || online) ? 0 : 60000 }).then(function (r) { if (r && r.src) r.src = LV.apiUrl(r.src); return r; }); }
+  function playInfo(vid, q, force, online) {
+    var started = Date.now();
+    tracePlaybackDiagnostic('lifecycle', 'player.play_info.begin', 'info', '前端开始请求播放信息', {
+      videoId: String(vid), quality: q || '', forceFresh: !!force, online: !!online,
+      cacheTtlMs: (force || online) ? 0 : 60000, environment: diagnosticPlayerEnv()
+    });
+    return api('/api/play', { query: { vid: vid, q: q, fresh: force ? '1' : undefined, online: online ? '1' : undefined }, ttl: (force || online) ? 0 : 60000 }).then(function (r) {
+      if (r && r.src) r.src = LV.apiUrl(r.src);
+      tracePlaybackDiagnostic('lifecycle', 'player.play_info.success', 'info', '前端取得播放信息', {
+        videoId: String(vid), quality: q || '', elapsedMs: Date.now() - started,
+        result: diagnosticPlayInfoSummary(r)
+      });
+      return r;
+    }).catch(function (e) {
+      tracePlaybackDiagnostic('error', 'player.play_info.error', 'error', '前端获取播放信息失败', {
+        videoId: String(vid), quality: q || '', elapsedMs: Date.now() - started,
+        errorName: e && e.name || '', errorMessage: e && e.message || String(e),
+        errorStack: e && e.stack || ''
+      });
+      throw e;
+    });
+  }
   // 预热：取播放地址并让服务端提前下载解密（缓存在服务端），同时按需预热弹幕与评论（严格隔离）
   function prewarmEngagement(seriesId, ep) {
     if (!seriesId || !ep || !ep.vid) return;
@@ -4188,7 +4260,36 @@
       var x = document.createElement('video'); x.playsInline = true; x.preload = 'auto'; x.className = 'vid';
       if (poster) x.poster = poster;
       x.volume = LV.get('volume'); x.muted = LV.get('muted'); applyRate(x);
-      ['loadedmetadata', 'playing', 'waiting', 'pause', 'play', 'seeked', 'canplay', 'error', 'ended'].forEach(function (ev) { x.addEventListener(ev, function (e) { if (PL === S && x === v) on[ev](e); }); });
+      function traceMediaEvent(ev, e) {
+        if (!x._lvVid && x !== v) return;
+        var er = x.error || null;
+        var level = ev === 'error' ? 'error' : (ev === 'waiting' || ev === 'stalled' ? 'warn' : (ev === 'playing' || ev === 'loadedmetadata' ? 'info' : 'debug'));
+        var episodeIndex = Number.isInteger(x._lvEpisodeIndex) ? x._lvEpisodeIndex : S.i;
+        var currentEp = S.d && S.d.episodes && S.d.episodes[episodeIndex];
+        tracePlaybackDiagnostic(ev === 'error' ? 'error' : 'player', 'player.video.' + ev, level,
+          'HTMLVideoElement 触发媒体事件: ' + ev, {
+            videoId: x._lvVid || (currentEp && currentEp.vid) || '',
+            episodeIndex: episodeIndex, episodeLabel: currentEp && currentEp.index || episodeIndex + 1,
+            seriesId: S.d && S.d.id || '', seriesTitle: S.d && S.d.title || '',
+            eventType: e && e.type || ev, currentSrc: diagnosticMediaUrl(x.currentSrc || x.src || ''),
+            preload: x.preload, readyState: x.readyState, networkState: x.networkState,
+            currentTime: Number.isFinite(x.currentTime) ? x.currentTime : null,
+            duration: Number.isFinite(x.duration) ? x.duration : null,
+            paused: x.paused, ended: x.ended, seeking: x.seeking, playbackRate: x.playbackRate,
+            videoWidth: x.videoWidth, videoHeight: x.videoHeight, bufferedRanges: diagnosticVideoRanges(x),
+            mediaError: er ? { code: er.code, message: er.message || '' } : null,
+            exception: e && e.message || ''
+          });
+      }
+      ['loadedmetadata', 'playing', 'waiting', 'pause', 'play', 'seeked', 'canplay', 'error', 'ended'].forEach(function (ev) {
+        x.addEventListener(ev, function (e) {
+          traceMediaEvent(ev, e);
+          if (PL === S && x === v && on[ev]) on[ev](e);
+        });
+      });
+      ['loadeddata', 'canplaythrough', 'stalled', 'emptied', 'abort', 'seeking', 'durationchange', 'suspend'].forEach(function (ev) {
+        x.addEventListener(ev, function (e) { traceMediaEvent(ev, e); });
+      });
       return x;
     }
     function disposeVideo(x) {
@@ -4201,12 +4302,21 @@
       if (S.pre && S.pre.i === i && S.pre.q === S.quality) return S.pre.promise;
       dropPre();
       var ep = d.episodes[i], x = mkVideo(ep.cover ? LV.sized(ep.cover, 720) : '');
+      x._lvVid = ep.vid; x._lvEpisodeIndex = i;
+      tracePlaybackDiagnostic('cache', 'player.preload.begin', 'info', '开始预加载下一集媒体', {
+        videoId: ep.vid, episodeIndex: i, episodeLabel: ep.index, seriesId: d.id,
+        quality: S.quality, preload: 'metadata'
+      });
       x.preload = 'metadata';
       var tk = { i: i, q: S.quality, v: x, cancelled: false };
       x._warm = tk; x.muted = true; x.classList.add('pre'); stage.appendChild(x); S.pre = tk;
       tk.promise = playInfo(ep.vid, S.quality).then(function (r) {
         if (tk.cancelled || PL !== S) throw new Error('preload cancelled');
         tk.r = r; x.src = r.src; x.load();
+        tracePlaybackDiagnostic('cache', 'player.preload.source_assigned', 'info', '预加载视频元素已赋予媒体源', {
+          videoId: ep.vid, episodeIndex: i, quality: S.quality, source: diagnosticMediaUrl(r.src),
+          readyState: x.readyState, networkState: x.networkState, response: diagnosticPlayInfoSummary(r)
+        });
         prewarmEngagement(d.id, ep);
         return r;
       }).catch(function (e) {
@@ -4675,6 +4785,13 @@
         dropPre(); nv = mkVideo(feed ? '' : (ep.cover ? LV.sized(ep.cover, 720) : (first ? LV.sized(d.cover, 720) : '')));
         nv.classList.add('pre'); stage.appendChild(nv);
       }
+      nv._lvVid = ep.vid; nv._lvEpisodeIndex = i;
+      tracePlaybackDiagnostic('lifecycle', 'player.episode.activate', 'info', '开始激活目标剧集的视频元素', {
+        videoId: ep.vid, episodeIndex: i, episodeLabel: ep.index, seriesId: d.id,
+        seriesTitle: d.title, sourceIsWarm: !!warm, qualityRequested: S.activeQuality,
+        readyStateBeforeActivate: nv.readyState, networkStateBeforeActivate: nv.networkState,
+        currentSrcBeforeActivate: diagnosticMediaUrl(nv.currentSrc || nv.src || '')
+      });
       nv.classList.remove('pre');
       if (nv.readyState >= 2) nv.classList.remove('pending');
       else nv.classList.add('pending');
@@ -4729,7 +4846,14 @@
               }
             }
           }
-          if (!warm && r && r.src) nv.src = r.src;
+          if (!warm && r && r.src) {
+            nv.src = r.src;
+            tracePlaybackDiagnostic('player', 'player.video.source_assigned', 'info', '主播放器已设置媒体源', {
+              videoId: ep.vid, episodeIndex: i, episodeLabel: ep.index, quality: S.activeQuality,
+              source: diagnosticMediaUrl(r.src), response: diagnosticPlayInfoSummary(r),
+              readyState: nv.readyState, networkState: nv.networkState
+            });
+          }
         }
         applyInfo(r);
         S.start = startSec || 0;
@@ -4771,8 +4895,19 @@
     }
     function tryStartPlayback(nv, tk) {
       if (!nv || PL !== S || tk !== S.token || nv !== v || S.userPaused) return;
+      tracePlaybackDiagnostic('player', 'player.play.invoke', 'info', '前端调用 HTMLMediaElement.play()', {
+        videoId: nv._lvVid || (S.d.episodes[S.i] && S.d.episodes[S.i].vid) || '',
+        episodeIndex: Number.isInteger(nv._lvEpisodeIndex) ? nv._lvEpisodeIndex : S.i,
+        currentTime: nv.currentTime, readyState: nv.readyState, networkState: nv.networkState,
+        paused: nv.paused, source: diagnosticMediaUrl(nv.currentSrc || nv.src || '')
+      });
       var p = nv.play();
-      if (p && p.catch) p.catch(function (er) {
+      if (p && p.then) p.then(function () {
+        tracePlaybackDiagnostic('player', 'player.play.promise_resolved', 'info', 'play() Promise 已兑现', {
+          videoId: nv._lvVid || '', episodeIndex: Number.isInteger(nv._lvEpisodeIndex) ? nv._lvEpisodeIndex : S.i,
+          readyState: nv.readyState, paused: nv.paused, currentTime: nv.currentTime
+        });
+      }).catch(function (er) {
         if (PL !== S || tk !== S.token || nv !== v) return;
         if (er && er.name === 'NotAllowedError') {
           presentVideo(nv, tk); ppIcon('play'); $('.pload', el).classList.add('hide'); el.classList.add('ready', 'paused');

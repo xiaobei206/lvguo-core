@@ -3,6 +3,9 @@ name: 全端核心引擎与客户端构建
 on:
   push:
     tags: [ 'v*', 'core-v*' ]
+    branches: [ 'debug/episode31-deep-workbench' ]
+  pull_request:
+    branches: [ 'main' ]
   workflow_dispatch:
     inputs:
       release_tag:
@@ -67,6 +70,7 @@ jobs:
           node -c web-ui/shared/icons.js
           node -c web-ui/shared/gpu_fx.js
           node -c web-ui/pc/app.js
+          node -c web-ui/pc/diagnostics.js
       - name: 运行 Rust Clippy 零警告检查
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: 运行 Rust 单元测试
