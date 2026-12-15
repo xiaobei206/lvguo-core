@@ -4910,15 +4910,30 @@ fn diagnostic_profile(profile: &DeviceProfile) -> Value {
 }
 
 async fn parse_play_gears(http: &Client, response: &Value, vid: &str) -> Result<Vec<Gear>, String> {
+    crate::diagnostics::record("model", "play.model.response_shape", "info",
+        "开始分析服务器播放模型结构", serde_json::json!({
+            "videoId":vid,"rootShape":diagnostic_value_shape(response),
+            "dataShape":diagnostic_value_shape(&response["data"]),
+            "videoModelDataShape":diagnostic_value_shape(&response["data"]["video_model_data"]),
+            "requestedVideoNodeShape":diagnostic_value_shape(&response["data"][vid]),
+            "rootKeys":diagnostic_object_keys(response),
+            "dataKeys":diagnostic_object_keys(&response["data"])
+        }));
     let mut data = &response["data"];
     let vmd = object_or_json(&data["video_model_data"]);
     let data_owned;
     if let Some(m) = vmd {
+        crate::diagnostics::record("model", "play.model.video_model_data.unwrap", "debug",
+            "video_model_data 可作为对象解析", serde_json::json!({"videoId":vid,"dataKeys":diagnostic_object_keys(&m)}));
         data_owned = m;
         data = &data_owned;
+    } else {
+        crate::diagnostics::record("model", "play.model.video_model_data.unwrap", "debug",
+            "video_model_data 不是可识别的对象/JSON 字符串", serde_json::json!({"videoId":vid,"shape":diagnostic_value_shape(&data["video_model_data"])}));
     }
     let node = &data[vid];
-    let mut model = play_model(&node["video_model"]);
+    let node_model = play_model(&node["video_model"]);
+    let mut model = node_model;
     if model.is_none() && !node["video_list"].is_null() {
         model = node.as_object().map(|_| node.clone());
     }
@@ -4928,22 +4943,85 @@ async fn parse_play_gears(http: &Client, response: &Value, vid: &str) -> Result<
     if model.is_none() && !data["video_list"].is_null() {
         model = data.as_object().map(|_| data.clone());
     }
-    let model = model.ok_or_else(|| "播放节点为空".to_string())?;
+    let model = match model {
+        Some(v) => v,
+        None => {
+            crate::diagnostics::record("model", "play.model.locate", "error",
+                "播放响应中没有识别到可用的 video_model/video_list 节点", serde_json::json!({
+                    "videoId":vid,"nodeShape":diagnostic_value_shape(node),
+                    "videoModelShape":diagnostic_value_shape(&node["video_model"]),
+                    "videoListShape":diagnostic_value_shape(&node["video_list"]),
+                    "dataShape":diagnostic_value_shape(data),
+                    "dataKeys":diagnostic_object_keys(data)
+                }));
+            return Err("播放节点为空".to_string());
+        }
+    };
+    let raw_rows = play_rows(&model["video_list"]);
+    crate::diagnostics::record("model", "play.model.video_list", "info",
+        "已定位播放模型候选列表", serde_json::json!({
+            "videoId":vid,"modelKeys":diagnostic_object_keys(&model),
+            "videoListShape":diagnostic_value_shape(&model["video_list"]),
+            "rowCount":raw_rows.len(),
+            "firstRows":raw_rows.iter().take(12).map(|v|diagnostic_value_shape(v)).collect::<Vec<_>>(),
+            "fallbackApiPresent":!extract_fallback_api(&model["fallback_api"]).is_empty(),
+            "encryptInfoShape":diagnostic_value_shape(&raw_rows.first().cloned().unwrap_or(Value::Null)["encrypt_info"])
+        }));
     let direct = parse_play_gear_rows(&model, &[]);
+    crate::diagnostics::record("model", "play.model.direct_parse", if direct.is_empty() {"error"} else {"info"},
+        "直连播放候选解析完成", serde_json::json!({
+            "videoId":vid,"inputRows":raw_rows.len(),"parsedGearCount":direct.len(),
+            "gears":direct.iter().map(|g|serde_json::json!({
+                "definition":g.definition,"codec":g.codec,"width":g.width,"height":g.height,
+                "size":g.size,"encrypted":g.encrypted,"spadeAPresent":!g.spade_a.is_empty(),
+                "spadeALength":g.spade_a.len(),"spadeASha256":crate::diagnostics::fingerprint_text(&g.spade_a),
+                "mainUrl":diagnostic_endpoint_summary(&g.main_url),"backupUrl":diagnostic_endpoint_summary(&g.backup_url),
+                "backupUrlCount":g.backup_urls.len()
+            })).collect::<Vec<_>>()
+        }));
     let mut fallback_gears = Vec::new();
     let fb_api = extract_fallback_api(&model["fallback_api"]);
     if !fb_api.is_empty() {
-        if let Ok((inner, seed)) = fetch_compatible_fallback(http, &fb_api).await {
-            fallback_gears = parse_play_gear_rows(&inner, &seed);
-        } else if direct.is_empty() {
-            return Err("播放 fallback 取源失败".into());
+        crate::diagnostics::record("model", "play.model.fallback.begin", "info",
+            "播放模型带有 fallback API，开始尝试", serde_json::json!({"videoId":vid,"fallback":diagnostic_endpoint_summary(&fb_api)}));
+        match fetch_compatible_fallback(http, &fb_api).await {
+            Ok((inner, seed)) => {
+                crate::diagnostics::record("model", "play.model.fallback.response", "info",
+                    "fallback API 返回成功", serde_json::json!({
+                        "videoId":vid,"responseShape":diagnostic_value_shape(&inner),
+                        "responseKeys":diagnostic_object_keys(&inner),
+                        "seedLength":seed.len(),"seedSha256":crate::diagnostics::fingerprint_bytes(&seed)
+                    }));
+                fallback_gears = parse_play_gear_rows(&inner, &seed);
+                crate::diagnostics::record("model", "play.model.fallback.parse", if fallback_gears.is_empty() {"warn"} else {"info"},
+                    "fallback 播放候选解析完成", serde_json::json!({"videoId":vid,"gearCount":fallback_gears.len()}));
+            }
+            Err(e) => {
+                crate::diagnostics::record("model", "play.model.fallback.error", if direct.is_empty() {"error"} else {"warn"},
+                    "fallback API 获取失败", serde_json::json!({"videoId":vid,"fallback":diagnostic_endpoint_summary(&fb_api),"error":e,"directGearCount":direct.len()}));
+                if direct.is_empty() {
+                    return Err("播放 fallback 取源失败".into());
+                }
+            }
         }
+    } else {
+        crate::diagnostics::record("model", "play.model.fallback.skip", "debug",
+            "模型未提供可识别的 fallback API", serde_json::json!({"videoId":vid}));
     }
     let mut out = merge_play_gears(direct, fallback_gears);
+    let before_codec_filter = out.len();
     if has_compatible_gear(&out) {
         out.retain(|g| !is_bytevc2_codec(&g.codec));
     }
+    crate::diagnostics::record("model", "play.model.compatibility_filter", if out.is_empty() {"error"} else {"info"},
+        "候选合并和兼容性过滤完成", serde_json::json!({
+            "videoId":vid,"beforeCodecFilter":before_codec_filter,"afterCodecFilter":out.len(),
+            "compatibleGearPresent":has_compatible_gear(&out),
+            "gears":out.iter().map(|g|serde_json::json!({"definition":g.definition,"codec":g.codec,"width":g.width,"height":g.height,"encrypted":g.encrypted,"spadeAPresent":!g.spade_a.is_empty(),"spadeALength":g.spade_a.len(),"spadeASha256":crate::diagnostics::fingerprint_text(&g.spade_a)})).collect::<Vec<_>>()
+        }));
     if out.is_empty() {
+        crate::diagnostics::record("model", "play.model.empty", "error",
+            "模型没有留下可用播放候选", serde_json::json!({"videoId":vid,"inputRows":raw_rows.len(),"directGearCount":before_codec_filter,"fallbackPresent":!fb_api.is_empty()}));
         return Err("播放模型没有直连视频列表".into());
     }
     Ok(out)
