@@ -4205,14 +4205,42 @@ impl Content {
 
             let p = mini_reel_v5_query(&d, profile);
             let signer = PlaybackSigner::new(&d.device_id, &profile.version_name).map_err(|_| "签名器初始化失败")?;
-            let signed = signer.sign_mobile_v5(&endpoint, &p, Some(&gz_bytes), now_ms(), None).map_err(|_| "请求签名失败")?;
+            let signed = signer.sign_mobile_v5(&endpoint, &p, Some(&gz_bytes), now_ms(), None).map_err(|e| {
+                crate::diagnostics::record("request", "playback.single.sign", "error", "单集播放请求签名失败",
+                    serde_json::json!({"videoId":vid,"attempt":attempt+1,"endpoint":diagnostic_endpoint_summary(&endpoint),"profile":diagnostic_profile(profile),"error":e.to_string()}));
+                "请求签名失败"
+            })?;
+            crate::diagnostics::record("identity", "playback.identity.profile", "info",
+                "单集播放使用的设备身份与客户端配置", serde_json::json!({"videoId":vid,"attempt":attempt+1,"profile":diagnostic_profile(profile),"identity":diagnostic_identity_facts(&d)}));
+            crate::diagnostics::record("request", "playback.single.request", "info",
+                "即将发送单集播放模型请求", serde_json::json!({
+                    "videoId":vid,"attempt":attempt+1,"method":"POST","configuredEndpoint":diagnostic_endpoint_summary(&endpoint),
+                    "signedEndpoint":diagnostic_endpoint_summary(&signed.url),"signer":"mobile_v5",
+                    "payloadEncoding":"gzip+json","requestBodyBytes":gz_bytes.len(),
+                    "requestBodySha256":crate::diagnostics::fingerprint_bytes(&gz_bytes),
+                    "queryParamCount":p.len(),"profile":diagnostic_profile(profile)
+                }));
             let mut h = vec![
                 ("User-Agent".into(), profile.ua.clone()),
                 ("Accept".into(), "application/json".into()),
                 ("Content-Encoding".into(), "gzip".into()),
             ];
             h.extend(signed.headers);
-            let r = do_request(&self.http, "POST", &signed.url, &h, Some(&gz_bytes)).await.map_err(|_| "网络请求失败")?;
+            let req_started = Instant::now();
+            let r = match do_request(&self.http, "POST", &signed.url, &h, Some(&gz_bytes)).await {
+                Ok(v) => v,
+                Err(e) => {
+                    crate::diagnostics::record("request", "playback.single.response", "error", "单集播放 HTTP 请求失败",
+                        serde_json::json!({"videoId":vid,"attempt":attempt+1,"method":"POST","endpoint":diagnostic_endpoint_summary(&endpoint),"error":e.to_string(),"elapsedMs":req_started.elapsed().as_millis()}));
+                    return Err(format!("网络请求失败: {e}"));
+                }
+            };
+            crate::diagnostics::record("request", "playback.single.response", if r.status==200 {"info"} else {"error"},
+                "单集播放模型 HTTP 响应已接收", serde_json::json!({
+                    "videoId":vid,"attempt":attempt+1,"method":"POST","endpoint":diagnostic_endpoint_summary(&endpoint),
+                    "httpStatus":r.status,"responseBytes":r.body.len(),"responseIsEmpty":r.body.iter().all(|b|b.is_ascii_whitespace()),
+                    "responseSha256":crate::diagnostics::fingerprint_bytes(&r.body),"elapsedMs":req_started.elapsed().as_millis()
+                }));
             let diag = |stage: &str| format!("{stage} (HTTP {}, {} bytes)", r.status, r.body.len());
             if r.status != 200 {
                 return Err(diag("HTTP 非成功响应"));
@@ -4288,14 +4316,44 @@ impl Content {
 
             let p = mini_reel_v5_query(&d, profile);
             let signer = PlaybackSigner::new(&d.device_id, &profile.version_name).map_err(|_| "签名器初始化失败")?;
-            let signed = signer.sign_mobile_v5(&endpoint, &p, Some(&gz_bytes), now_ms(), None).map_err(|_| "请求签名失败")?;
+            let signed = signer.sign_mobile_v5(&endpoint, &p, Some(&gz_bytes), now_ms(), None).map_err(|e| {
+                crate::diagnostics::record("request", "playback.multi.sign", "error", "多模型播放请求签名失败",
+                    serde_json::json!({"videoId":vid,"attempt":attempt+1,"scene":eff_scene,"endpoint":diagnostic_endpoint_summary(&endpoint),"profile":diagnostic_profile(profile),"error":e.to_string()}));
+                "请求签名失败"
+            })?;
+            crate::diagnostics::record("identity", "playback.identity.profile", "info",
+                "多模型播放使用的设备身份与客户端配置", serde_json::json!({"videoId":vid,"attempt":attempt+1,"route":if eff_scene.is_empty() {"legacy"} else {"dynamic"},"profile":diagnostic_profile(profile),"identity":diagnostic_identity_facts(&d)}));
+            crate::diagnostics::record("request", "playback.multi.request", "info",
+                "即将发送多模型播放请求", serde_json::json!({
+                    "videoId":vid,"attempt":attempt+1,"method":"POST","route":if eff_scene.is_empty() {"legacy"} else {"dynamic"},
+                    "scene":eff_scene,"configuredEndpoint":diagnostic_endpoint_summary(&endpoint),
+                    "signedEndpoint":diagnostic_endpoint_summary(&signed.url),"signer":"mobile_v5",
+                    "payloadEncoding":"gzip+json","requestBodyBytes":gz_bytes.len(),
+                    "requestBodySha256":crate::diagnostics::fingerprint_bytes(&gz_bytes),
+                    "queryParamCount":p.len(),"profile":diagnostic_profile(profile)
+                }));
             let mut h = vec![
                 ("User-Agent".into(), profile.ua.clone()),
                 ("Accept".into(), "application/json".into()),
                 ("Content-Encoding".into(), "gzip".into()),
             ];
             h.extend(signed.headers);
-            let r = do_request(&self.http, "POST", &signed.url, &h, Some(&gz_bytes)).await.map_err(|_| "网络请求失败")?;
+            let req_started = Instant::now();
+            let r = match do_request(&self.http, "POST", &signed.url, &h, Some(&gz_bytes)).await {
+                Ok(v) => v,
+                Err(e) => {
+                    crate::diagnostics::record("request", "playback.multi.response", "error", "多模型播放 HTTP 请求失败",
+                        serde_json::json!({"videoId":vid,"attempt":attempt+1,"route":if eff_scene.is_empty() {"legacy"} else {"dynamic"},"method":"POST","endpoint":diagnostic_endpoint_summary(&endpoint),"error":e.to_string(),"elapsedMs":req_started.elapsed().as_millis()}));
+                    return Err(format!("网络请求失败: {e}"));
+                }
+            };
+            crate::diagnostics::record("request", "playback.multi.response", if r.status==200 {"info"} else {"error"},
+                "多模型播放 HTTP 响应已接收", serde_json::json!({
+                    "videoId":vid,"attempt":attempt+1,"route":if eff_scene.is_empty() {"legacy"} else {"dynamic"},"method":"POST",
+                    "endpoint":diagnostic_endpoint_summary(&endpoint),"httpStatus":r.status,
+                    "responseBytes":r.body.len(),"responseIsEmpty":r.body.iter().all(|b|b.is_ascii_whitespace()),
+                    "responseSha256":crate::diagnostics::fingerprint_bytes(&r.body),"elapsedMs":req_started.elapsed().as_millis()
+                }));
             let diag = |stage: &str| format!("{stage} (HTTP {}, {} bytes)", r.status, r.body.len());
             if r.status != 200 {
                 return Err(diag("HTTP 非成功响应"));
@@ -4352,7 +4410,19 @@ impl Content {
             let signer = PlaybackSigner::new(&d.device_id, &profile.version_name).map_err(|_| "签名器初始化失败")?;
             let signed = signer
                 .sign_mobile_v5(endpoint, &p, None, now_ms(), None)
-                .map_err(|_| "请求签名失败")?;
+                .map_err(|e| {
+                    crate::diagnostics::record("request", "playback.videotab.sign", "error", "video_tab 播放请求签名失败",
+                        serde_json::json!({"videoId":vid,"attempt":attempt+1,"endpoint":diagnostic_endpoint_summary(endpoint),"profile":diagnostic_profile(profile),"error":e.to_string()}));
+                    "请求签名失败"
+                })?;
+            crate::diagnostics::record("identity", "playback.identity.profile", "info",
+                "video_tab 播放使用的设备身份与客户端配置", serde_json::json!({"videoId":vid,"attempt":attempt+1,"profile":diagnostic_profile(profile),"identity":diagnostic_identity_facts(&d)}));
+            crate::diagnostics::record("request", "playback.videotab.request", "info",
+                "即将发送 video_tab 播放模型请求", serde_json::json!({
+                    "videoId":vid,"attempt":attempt+1,"method":"GET","configuredEndpoint":diagnostic_endpoint_summary(endpoint),
+                    "signedEndpoint":diagnostic_endpoint_summary(&signed.url),"signer":"mobile_v5",
+                    "queryParamCount":p.len(),"payloadPresent":false,"profile":diagnostic_profile(profile)
+                }));
             let mut h = vec![
                 ("User-Agent".into(), profile.ua.clone()),
                 ("Accept".into(), "application/json".into()),
@@ -4363,7 +4433,21 @@ impl Content {
                 }
                 h.push((k, v));
             }
-            let r = do_request(&self.http, "GET", &signed.url, &h, None).await.map_err(|_| "网络请求失败")?;
+            let req_started = Instant::now();
+            let r = match do_request(&self.http, "GET", &signed.url, &h, None).await {
+                Ok(v) => v,
+                Err(e) => {
+                    crate::diagnostics::record("request", "playback.videotab.response", "error", "video_tab HTTP 请求失败",
+                        serde_json::json!({"videoId":vid,"attempt":attempt+1,"method":"GET","endpoint":diagnostic_endpoint_summary(endpoint),"error":e.to_string(),"elapsedMs":req_started.elapsed().as_millis()}));
+                    return Err(format!("网络请求失败: {e}"));
+                }
+            };
+            crate::diagnostics::record("request", "playback.videotab.response", if r.status==200 {"info"} else {"error"},
+                "video_tab 播放模型 HTTP 响应已接收", serde_json::json!({
+                    "videoId":vid,"attempt":attempt+1,"method":"GET","endpoint":diagnostic_endpoint_summary(endpoint),
+                    "httpStatus":r.status,"responseBytes":r.body.len(),"responseIsEmpty":r.body.iter().all(|b|b.is_ascii_whitespace()),
+                    "responseSha256":crate::diagnostics::fingerprint_bytes(&r.body),"elapsedMs":req_started.elapsed().as_millis()
+                }));
             let diag = |stage: &str| format!("{stage} (HTTP {}, {} bytes)", r.status, r.body.len());
             if r.status != 200 {
                 return Err(diag("HTTP 非成功响应"));
@@ -4897,6 +4981,24 @@ fn diagnostic_endpoint_summary(raw: &str) -> Value {
         }),
         Err(e) => json!({"configuredLength":raw.len(),"configuredSha256":crate::diagnostics::fingerprint_text(raw),"absoluteUrl":false,"parseError":e.to_string()}),
     }
+}
+
+fn diagnostic_identity_facts(device: &MiniReelDevice) -> Value {
+    serde_json::json!({
+        "deviceIdPresent":!device.device_id.is_empty(),
+        "deviceIdLength":device.device_id.len(),
+        "deviceIdSha256":crate::diagnostics::fingerprint_text(&device.device_id),
+        "installIdPresent":!device.install_id.is_empty(),
+        "installIdLength":device.install_id.len(),
+        "installIdSha256":crate::diagnostics::fingerprint_text(&device.install_id),
+        "cdidPresent":!device.cdid.is_empty(),
+        "cdidLength":device.cdid.len(),
+        "cdidSha256":crate::diagnostics::fingerprint_text(&device.cdid),
+        "openudidPresent":!device.openudid.is_empty(),
+        "openudidLength":device.openudid.len(),
+        "egdiPresent":!device.egdi.is_empty(),
+        "profileVersion":device.profile_version
+    })
 }
 
 fn diagnostic_profile(profile: &DeviceProfile) -> Value {
