@@ -14,6 +14,7 @@ const CATEGORIES: &[(&str, &str)] = &[
 
 struct State {
     enabled: bool,
+    session_id: String,
     categories: BTreeMap<String, bool>,
     next_seq: u64,
     events: VecDeque<Value>,
@@ -23,6 +24,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             enabled: true,
+            session_id: String::new(),
             categories: CATEGORIES.iter().map(|(k, _)| ((*k).to_string(), true)).collect(),
             next_seq: 1,
             events: VecDeque::with_capacity(MAX_EVENTS),
@@ -46,8 +48,8 @@ pub fn record(category: &str, stage: &str, level: &str, message: &str, details: 
     let seq = guard.next_seq;
     guard.next_seq = guard.next_seq.saturating_add(1);
     let event = json!({
-        "seq": seq, "timestampMs": now_ms(), "category": category,
-        "level": level, "stage": stage, "message": message, "details": details
+        "seq": seq, "timestampMs": now_ms(), "sessionId": guard.session_id,
+        "category": category, "level": level, "stage": stage, "message": message, "details": details
     });
     if guard.events.len() >= MAX_EVENTS { guard.events.pop_front(); }
     guard.events.push_back(event);
@@ -76,22 +78,24 @@ fn snapshot(params: &Value) -> Value {
     let latest_seq = guard.events.back().and_then(|e| e["seq"].as_u64()).unwrap_or(0);
     let oldest_seq = guard.events.front().and_then(|e| e["seq"].as_u64()).unwrap_or(0);
     json!({
-        "enabled": guard.enabled, "categories": categories_json(&guard),
+        "enabled": guard.enabled, "sessionId": guard.session_id, "categories": categories_json(&guard),
         "count": guard.events.len(), "oldestSeq": oldest_seq, "latestSeq": latest_seq, "events": rows
     })
 }
 fn configure(params: &Value) -> Value {
     let enabled = params.get("enabled").and_then(Value::as_bool);
+    let session_id = params.get("sessionId").and_then(Value::as_str).unwrap_or("").trim().to_string();
     let updates = params.get("categories").and_then(Value::as_object).cloned().unwrap_or_default();
     let mut guard = state().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(value) = enabled { guard.enabled = value; }
+    if !session_id.is_empty() { guard.session_id = session_id; }
     for (key, value) in updates {
         if CATEGORIES.iter().any(|(known, _)| *known == key) {
             if let Some(flag) = value.as_bool() { guard.categories.insert(key, flag); }
         }
     }
     json!({
-        "enabled": guard.enabled, "categories": categories_json(&guard), "count": guard.events.len(),
+        "enabled": guard.enabled, "sessionId": guard.session_id, "categories": categories_json(&guard), "count": guard.events.len(),
         "latestSeq": guard.events.back().and_then(|e| e["seq"].as_u64()).unwrap_or(0)
     })
 }
