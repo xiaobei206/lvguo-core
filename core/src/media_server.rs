@@ -7,7 +7,7 @@
 //!    每收到一块网络数据即用 AES-CTR 按偏移原地解密并立刻写出到播放器，支持瞬时首帧与零卡顿拖动；
 //! 3. **并发请求合并**：同一剧集清晰度的并发首帧/预热共享同一 `watch` 信号，避免重复建索引。
 
-use crate::cenc::{spade_to_key, CencIndex};
+use crate::cenc::CencIndex;
 use crate::upstream::content::{pick_gear, Content, Gear};
 use reqwest::Client;
 use std::collections::{HashMap, VecDeque};
