@@ -38,7 +38,7 @@ $('#categoryList').addEventListener('click',e=>{if(e.target.matches('input'))ret
 $('#eventRows').addEventListener('click',e=>{const row=e.target.closest('[data-event]');if(!row)return;state.selected=Number(row.dataset.event);renderEvents()});
 $('#copyEvent').addEventListener('click',()=>{const e=selectedEvent();if(e)copy(JSON.stringify(e,null,2));else toast('先选择一条事件')});
 $('#copyFiltered').addEventListener('click',()=>copy(exportTxt(filteredEvents())));
-$('#copyCategory').addEventListener('click',()=>{const e=selectedEvent();if(!e){toast('先选择一条事件');return}copy(exportTxt(state.events.filter(x=>x.category===e.category))});
+$('#copyCategory').addEventListener('click',()=>{const e=selectedEvent();if(!e){toast('先选择一条事件');return}copy(exportTxt(state.events.filter(x=>x.category===e.category)));});
 $('#copyErrors').addEventListener('click',()=>copy(exportTxt(state.events.filter(e=>e.level==='error'||e.category==='error'))));
 $('#exportJson').addEventListener('click',()=>download(safeName('json'),JSON.stringify(exportPayload(filteredEvents()),null,2),'application/json;charset=utf-8'));
 $('#exportMd').addEventListener('click',()=>download(safeName('md'),exportMd(filteredEvents()),'text/markdown;charset=utf-8'));
