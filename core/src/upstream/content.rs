@@ -4991,6 +4991,79 @@ fn diagnostic_value_shape(v: &Value) -> Value {
     shape
 }
 
+fn diagnostic_value_snapshot(v: &Value, key_hint: &str, depth: usize) -> Value {
+    use serde_json::json;
+    let lower = key_hint.to_ascii_lowercase();
+    if lower == "spade_a" || lower == "spadea" || lower.contains("raw_key") || lower == "aes_key" || lower == "decryption_key" {
+        let raw = v.as_str().unwrap_or("");
+        return json!({
+            "omittedSensitiveMaterial": true,
+            "present": !raw.is_empty(),
+            "length": raw.len(),
+            "sha256": crate::diagnostics::fingerprint_text(raw)
+        });
+    }
+    if lower.contains("cookie") || lower.contains("authorization") || lower == "token"
+        || lower.ends_with("_token") || lower.contains("signature") || lower == "x-ss-stub"
+        || lower == "sign" || lower.ends_with("_sign") || lower.contains("password")
+    {
+        let raw = v.as_str().unwrap_or("");
+        return json!({
+            "credentialValueOmitted": true,
+            "present": !raw.is_empty(),
+            "length": raw.len(),
+            "sha256": crate::diagnostics::fingerprint_text(raw)
+        });
+    }
+    if depth >= 9 {
+        return json!({"truncated":true,"reason":"max-depth","valueType":diagnostic_value_type(v)});
+    }
+    match v {
+        Value::Object(m) => {
+            let mut out = serde_json::Map::new();
+            out.insert("__keyCount".to_string(), json!(m.len()));
+            for (k, value) in m.iter().take(250) {
+                let lk = k.to_ascii_lowercase();
+                if (lk == "url" || lk.ends_with("_url") || lk.ends_with("url") || lk == "fallback_api")
+                    && value.is_string()
+                {
+                    out.insert(k.clone(), diagnostic_endpoint_summary(value.as_str().unwrap_or("")));
+                } else {
+                    out.insert(k.clone(), diagnostic_value_snapshot(value, k, depth + 1));
+                }
+            }
+            if m.len() > 250 { out.insert("__omittedKeyCount".into(), json!(m.len() - 250)); }
+            Value::Object(out)
+        }
+        Value::Array(a) => {
+            let rows: Vec<Value> = a.iter().take(80)
+                .map(|item| diagnostic_value_snapshot(item, key_hint, depth + 1)).collect();
+            json!({"__arrayLength":a.len(),"items":rows,"__omittedItemCount":a.len().saturating_sub(rows.len())})
+        }
+        Value::String(s) if s.len() > 4096 => json!({
+            "__stringTruncated":true,"length":s.len(),
+            "sha256":crate::diagnostics::fingerprint_text(s),
+            "preview":s.chars().take(256).collect::<String>()
+        }),
+        _ => v.clone(),
+    }
+}
+
+fn diagnostic_error_text(raw: &str) -> String {
+    // 保留可用于定位的错误文本，但不把可能包含签名 URL 的 query 值写进诊断。
+    if let Some(qpos) = raw.find("://") {
+        if let Some(query) = raw[qpos..].find('?') {
+            let abs = qpos + query;
+            let suffix = &raw[abs..];
+            if let Some(end) = suffix.find(|c: char| c.is_whitespace() || c == ')' || c == '"' || c == '\'') {
+                return format!("{}?query=<omitted>{}", &raw[..abs], &suffix[end..]);
+            }
+            return format!("{}?query=<omitted>", &raw[..abs]);
+        }
+    }
+    raw.to_string()
+}
+
 fn diagnostic_endpoint_summary(raw: &str) -> Value {
     use serde_json::json;
     match url::Url::parse(raw) {
@@ -5041,6 +5114,12 @@ async fn parse_play_gears(http: &Client, response: &Value, vid: &str) -> Result<
             "requestedVideoNodeShape":diagnostic_value_shape(&response["data"][vid]),
             "rootKeys":diagnostic_object_keys(response),
             "dataKeys":diagnostic_object_keys(&response["data"])
+        }));
+    crate::diagnostics::record("model", "play.model.payload_snapshot", "debug",
+        "记录受限的播放响应字段值快照（URL 查询值、凭证字段和原始密钥材料除外）",
+        serde_json::json!({
+            "videoId":vid,
+            "response":diagnostic_value_snapshot(response,"",0)
         }));
     let mut data = &response["data"];
     let vmd = object_or_json(&data["video_model_data"]);
