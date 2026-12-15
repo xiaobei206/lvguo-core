@@ -4994,7 +4994,9 @@ fn diagnostic_value_shape(v: &Value) -> Value {
 fn diagnostic_value_snapshot(v: &Value, key_hint: &str, depth: usize) -> Value {
     use serde_json::json;
     let lower = key_hint.to_ascii_lowercase();
-    if lower == "spade_a" || lower == "spadea" || lower.contains("raw_key") || lower == "aes_key" || lower == "decryption_key" {
+    if lower == "spade_a" || lower == "spadea" || lower.contains("raw_key") || lower == "key"
+        || lower == "key_bytes" || lower.contains("key_material") || lower == "clear_key"
+        || lower == "aes_key" || lower == "decryption_key" {
         let raw = v.as_str().unwrap_or("");
         return json!({
             "omittedSensitiveMaterial": true,
