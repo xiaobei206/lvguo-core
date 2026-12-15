@@ -5167,7 +5167,7 @@ async fn parse_play_gears(http: &Client, response: &Value, vid: &str) -> Result<
             "videoId":vid,"modelKeys":diagnostic_object_keys(&model),
             "videoListShape":diagnostic_value_shape(&model["video_list"]),
             "rowCount":raw_rows.len(),
-            "firstRows":raw_rows.iter().take(12).map(|v|diagnostic_value_shape(v)).collect::<Vec<_>>(),
+            "firstRows":raw_rows.iter().take(12).map(diagnostic_value_shape).collect::<Vec<_>>(),
             "fallbackApiPresent":!extract_fallback_api(&model["fallback_api"]).is_empty(),
             "encryptInfoShape":diagnostic_value_shape(&raw_rows.first().cloned().unwrap_or(Value::Null)["encrypt_info"])
         }));
