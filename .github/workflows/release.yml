@@ -4,6 +4,8 @@ on:
   push:
     tags: [ 'v*', 'core-v*' ]
     branches: [ 'debug/episode31-deep-workbench' ]
+  pull_request:
+    branches: [ 'main' ]
   workflow_dispatch:
     inputs:
       release_tag:
