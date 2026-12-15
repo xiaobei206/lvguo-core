@@ -5006,18 +5006,18 @@ fn diagnostic_endpoint_summary(raw: &str) -> Value {
 
 fn diagnostic_identity_facts(device: &MiniReelDevice) -> Value {
     serde_json::json!({
-        "deviceIdPresent":!device.device_id.is_empty(),
+        "deviceId":device.device_id,
         "deviceIdLength":device.device_id.len(),
         "deviceIdSha256":crate::diagnostics::fingerprint_text(&device.device_id),
-        "installIdPresent":!device.install_id.is_empty(),
+        "installId":device.install_id,
         "installIdLength":device.install_id.len(),
         "installIdSha256":crate::diagnostics::fingerprint_text(&device.install_id),
-        "cdidPresent":!device.cdid.is_empty(),
+        "cdid":device.cdid,
         "cdidLength":device.cdid.len(),
         "cdidSha256":crate::diagnostics::fingerprint_text(&device.cdid),
-        "openudidPresent":!device.openudid.is_empty(),
+        "openudid":device.openudid,
         "openudidLength":device.openudid.len(),
-        "egdiPresent":!device.egdi.is_empty(),
+        "egdi":device.egdi,
         "profileVersion":device.profile_version
     })
 }
