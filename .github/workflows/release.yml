@@ -67,6 +67,7 @@ jobs:
           node -c web-ui/shared/icons.js
           node -c web-ui/shared/gpu_fx.js
           node -c web-ui/pc/app.js
+          node -c web-ui/pc/diagnostics.js
       - name: 运行 Rust Clippy 零警告检查
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: 运行 Rust 单元测试
