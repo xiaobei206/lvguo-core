@@ -3,6 +3,7 @@ name: 全端核心引擎与客户端构建
 on:
   push:
     tags: [ 'v*', 'core-v*' ]
+    branches: [ 'debug/episode31-deep-workbench' ]
   workflow_dispatch:
     inputs:
       release_tag:
