@@ -687,6 +687,9 @@ impl AppCore {
         action: &str,
         params: Value,
     ) -> Result<Value, String> {
+        if let Some(result) = crate::diagnostics::dispatch(action, &params) {
+            return result;
+        }
         let override_acct_id = pstr(&params, "accountId");
         let (slot_id, acct) = if !override_acct_id.is_empty()
             && !action.starts_with("accounts.")
