@@ -1057,36 +1057,85 @@ async fn resolve_stream_meta(
     content: &Content,
     http: &Client,
 ) -> Result<StreamMeta, String> {
+    crate::diagnostics::record("media_proxy", "media.resolve.begin", "info",
+        "开始解析媒体流元数据", serde_json::json!({"videoId":vid,"qualityRequested":quality,"headPrefetchBytes":HEAD_PREFETCH_BYTES,"maxAttempts":2}));
     let mut fresh = false;
     for attempt in 0..2 {
-        let gears = content.play(vid, fresh).await?;
-        let gear = pick_gear(&gears, quality, 1080)
-            .cloned()
-            .ok_or_else(|| "暂无可用播放清晰度".to_string())?;
+        crate::diagnostics::record("media_proxy", "media.resolve.play_model", "debug",
+            "调用播放模型线路", serde_json::json!({"videoId":vid,"attempt":attempt+1,"forceFresh":fresh}));
+        let gears = match content.play(vid, fresh).await {
+            Ok(v) => v,
+            Err(e) => {
+                crate::diagnostics::record("media_proxy", "media.resolve.play_model", "error",
+                    "获取播放模型失败", serde_json::json!({"videoId":vid,"attempt":attempt+1,"error":e}));
+                return Err(e);
+            }
+        };
+        crate::diagnostics::record("media_proxy", "media.resolve.play_model", "info",
+            "已取得播放清晰度候选", serde_json::json!({
+                "videoId":vid,"attempt":attempt+1,"candidateCount":gears.len(),
+                "candidates":gears.iter().map(|g| serde_json::json!({
+                    "definition":g.definition,"codec":g.codec,"width":g.width,"height":g.height,
+                    "size":g.size,"encrypted":g.encrypted,"hasSpadeA":!g.spade_a.is_empty(),
+                    "spadeALength":g.spade_a.len(),"spadeASha256":crate::diagnostics::fingerprint_text(&g.spade_a),
+                    "mainUrl":diagnostic_url_summary(&g.main_url),"backupUrl":diagnostic_url_summary(&g.backup_url),
+                    "backupUrlCount":g.backup_urls.len()
+                })).collect::<Vec<_>>()
+            }));
+        let gear = match pick_gear(&gears, quality, 1080).cloned() {
+            Some(v) => v,
+            None => {
+                crate::diagnostics::record("media_proxy", "media.resolve.quality_select", "error",
+                    "没有可用的清晰度候选", serde_json::json!({"videoId":vid,"qualityRequested":quality,"candidateCount":gears.len()}));
+                return Err("暂无可用播放清晰度".to_string());
+            }
+        };
+        crate::diagnostics::record("media_proxy", "media.resolve.quality_select", "info",
+            "清晰度候选已选中", serde_json::json!({"videoId":vid,"requested":quality,"selected":gear.definition,"codec":gear.codec,"width":gear.width,"height":gear.height,"size":gear.size,"encrypted":gear.encrypted,"spadeALength":gear.spade_a.len()}));
         let urls = collect_gear_urls(&gear);
         if urls.is_empty() {
+            crate::diagnostics::record("media_proxy", "media.resolve.url_select", "error",
+                "所选清晰度没有播放 URL", serde_json::json!({"videoId":vid,"definition":gear.definition,"mainUrlPresent":!gear.main_url.is_empty(),"backupUrlPresent":!gear.backup_url.is_empty(),"backupUrlCount":gear.backup_urls.len()}));
             return Err("播放地址为空".into());
         }
+        crate::diagnostics::record("media_proxy", "media.resolve.url_select", "info",
+            "准备按候选顺序获取 MP4 首片", serde_json::json!({"videoId":vid,"urlCount":urls.len(),"urls":urls.iter().map(|u|diagnostic_url_summary(u)).collect::<Vec<_>>(),"rangeStart":0,"rangeEnd":HEAD_PREFETCH_BYTES-1}));
 
+        let started = Instant::now();
         let (mut head_bytes, maybe_total) =
             match fetch_range_bytes(&urls, 0, HEAD_PREFETCH_BYTES - 1, http).await {
                 Ok(v) => v,
-                Err((true, _)) if attempt == 0 => {
+                Err((true, reason)) if attempt == 0 => {
+                    crate::diagnostics::record("media_proxy", "media.resolve.head_range", "warn",
+                        "首片获取失败，准备强制刷新模型后重试", serde_json::json!({"videoId":vid,"attempt":attempt+1,"error":reason,"elapsedMs":started.elapsed().as_millis()}));
                     fresh = true;
                     continue;
                 }
-                Err((_, e)) => return Err(e),
+                Err((_, e)) => {
+                    crate::diagnostics::record("media_proxy", "media.resolve.head_range", "error",
+                        "首片 Range 请求失败", serde_json::json!({"videoId":vid,"attempt":attempt+1,"error":e,"elapsedMs":started.elapsed().as_millis()}));
+                    return Err(e);
+                }
             };
+        crate::diagnostics::record("media_proxy", "media.resolve.head_range", "info",
+            "首片 Range 请求成功", serde_json::json!({"videoId":vid,"attempt":attempt+1,"bytesReceived":head_bytes.len(),"reportedTotalBytes":maybe_total,"elapsedMs":started.elapsed().as_millis(),"headSha256":crate::diagnostics::fingerprint_bytes(&head_bytes)}));
         let total_size = maybe_total.unwrap_or(if gear.size > 0 {
             gear.size as usize
         } else {
             head_bytes.len()
         });
         if total_size == 0 || head_bytes.is_empty() {
+            crate::diagnostics::record("media_proxy", "media.resolve.head_validate", "error",
+                "首片或媒体长度为空", serde_json::json!({"videoId":vid,"totalSize":total_size,"headBytes":head_bytes.len()}));
             return Err("媒体数据为空".into());
         }
 
+        crate::diagnostics::record("media_proxy", "media.resolve.head_validate", "info",
+            "媒体首片长度检查通过", serde_json::json!({"videoId":vid,"totalSize":total_size,"headBytes":head_bytes.len(),"gearSize":gear.size,"encrypted":gear.encrypted,"spadeAPresent":!gear.spade_a.is_empty()}));
+
         if !gear.encrypted || gear.spade_a.is_empty() {
+            crate::diagnostics::record("media_proxy", "media.resolve.unencrypted", "info",
+                "当前播放源未被标记为加密，跳过 CENC 索引", serde_json::json!({"videoId":vid,"encryptedFlag":gear.encrypted,"spadeAPresent":!gear.spade_a.is_empty()}));
             return Ok(StreamMeta {
                 urls,
                 total_size,
@@ -1114,18 +1163,28 @@ async fn resolve_stream_meta(
                     .0
             };
             let Some((raw_size, typ, hdr_len)) = parse_top_box_header(&hdr_slice) else {
+                crate::diagnostics::record("cenc", "cenc.mp4.box_header", "error",
+                    "无法解析顶层 MP4 box 头", serde_json::json!({"videoId":vid,"offset":at,"headerBytes":hdr_slice.len(),"headerSha256":crate::diagnostics::fingerprint_bytes(&hdr_slice)}));
                 break;
             };
+            crate::diagnostics::record("cenc", "cenc.mp4.box_header", "debug",
+                "识别到 MP4 顶层 box", serde_json::json!({"videoId":vid,"offset":at,"rawSize":raw_size,"boxType":String::from_utf8_lossy(&typ).to_string(),"headerLength":hdr_len}));
             let box_size = if raw_size == 0 {
                 total_size - at
             } else {
                 raw_size
             };
             if box_size < hdr_len || at + box_size > total_size {
+                crate::diagnostics::record("cenc", "cenc.mp4.box_validate", "error",
+                    "MP4 box 长度超出媒体范围", serde_json::json!({"videoId":vid,"offset":at,"boxSize":box_size,"headerLength":hdr_len,"totalSize":total_size}));
                 return Err("视频索引结构损坏".into());
             }
             if &typ == b"moov" {
+                crate::diagnostics::record("cenc", "cenc.mp4.moov_found", "info",
+                    "已定位 moov 索引盒", serde_json::json!({"videoId":vid,"offset":at,"boxSize":box_size,"headerLength":hdr_len,"headBufferContainsWholeMoov":at+box_size<=head_bytes.len()}));
                 if box_size > MAX_MOOV_BYTES {
+                    crate::diagnostics::record("cenc", "cenc.mp4.moov_validate", "error",
+                        "moov 超过核心允许的最大长度", serde_json::json!({"videoId":vid,"offset":at,"boxSize":box_size,"maxBytes":MAX_MOOV_BYTES}));
                     return Err("视频索引过大".into());
                 }
                 let moov_bytes = if at + box_size <= head_bytes.len() {
@@ -1142,24 +1201,68 @@ async fn resolve_stream_meta(
             at += box_size;
         }
 
-        let (moov_off, moov_bytes) =
-            moov_pair.ok_or_else(|| "未找到加密视频索引 (moov)".to_string())?;
-        let key = spade_to_key(&gear.spade_a).ok_or_else(|| "解析媒体密钥失败".to_string())?;
+        let (moov_off, moov_bytes) = match moov_pair {
+            Some(v) => v,
+            None => {
+                crate::diagnostics::record("cenc", "cenc.mp4.moov_find", "error",
+                    "遍历 MP4 顶层 box 后没有找到 moov", serde_json::json!({"videoId":vid,"totalSize":total_size,"headBytes":head_bytes.len(),"scanLimit":64}));
+                return Err("未找到加密视频索引 (moov)".to_string());
+            }
+        };
+        crate::diagnostics::record("cenc", "cenc.mp4.moov_bytes", "info",
+            "已取得完整 moov 字节", serde_json::json!({"videoId":vid,"offset":moov_off,"length":moov_bytes.len(),"sha256":crate::diagnostics::fingerprint_bytes(&moov_bytes),"headBytes":head_bytes.len(),"totalSize":total_size}));
+        let (key, key_report) = crate::cenc::spade::spade_to_key_detailed(&gear.spade_a);
+        let key = match key {
+            Some(v) => v,
+            None => {
+                crate::diagnostics::record("protected_media", "cenc.key_material.reject", "error",
+                    "spade_a 无法被当前核心解析，未进入 CENC 索引构建", serde_json::json!({"videoId":vid,"definition":gear.definition,"keyReport":key_report}));
+                return Err("解析媒体密钥失败".to_string());
+            }
+        };
         let need_moov_slice = moov_off + moov_bytes.len() > head_bytes.len();
-        let (idx, mut moov_bytes) = tokio::task::spawn_blocking(move || {
+        let moov_len_before = moov_bytes.len();
+        let (idx, mut moov_bytes) = match tokio::task::spawn_blocking(move || {
             let idx = CencIndex::new(&moov_bytes, moov_off as i64, &key)?;
             Ok::<_, String>((idx, moov_bytes))
-        })
-        .await
-        .map_err(|e| format!("索引构建线程异常: {e}"))??;
+        }).await {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => {
+                crate::diagnostics::record("cenc", "cenc.index.build", "error",
+                    "CENC 索引构建失败", serde_json::json!({"videoId":vid,"moovOffset":moov_off,"moovLength":moov_len_before,"error":e}));
+                return Err(e);
+            }
+            Err(e) => {
+                let msg = format!("索引构建线程异常: {e}");
+                crate::diagnostics::record("cenc", "cenc.index.build", "error",
+                    "CENC 索引构建线程异常", serde_json::json!({"videoId":vid,"error":msg}));
+                return Err(msg);
+            }
+        };
+        crate::diagnostics::record("cenc", "cenc.index.build", "info",
+            "CENC 索引构建成功", serde_json::json!({"videoId":vid,"moovOffset":moov_off,"moovLength":moov_bytes.len(),"needSeparateMoovSlice":need_moov_slice}));
         let idx = Arc::new(idx);
-        idx.transform(&mut head_bytes, 0)?;
+        if let Err(e) = idx.transform(&mut head_bytes, 0) {
+            crate::diagnostics::record("cenc", "cenc.first_chunk.transform", "error",
+                "首片 CENC 转换失败", serde_json::json!({"videoId":vid,"headBytes":head_bytes.len(),"error":e}));
+            return Err(e);
+        }
+        crate::diagnostics::record("cenc", "cenc.first_chunk.transform", "info",
+            "首片 CENC 转换成功", serde_json::json!({"videoId":vid,"headBytes":head_bytes.len(),"headSha256AfterTransform":crate::diagnostics::fingerprint_bytes(&head_bytes)}));
         let moov_slice = if need_moov_slice {
-            idx.transform(&mut moov_bytes, moov_off as i64)?;
+            if let Err(e) = idx.transform(&mut moov_bytes, moov_off as i64) {
+                crate::diagnostics::record("cenc", "cenc.moov.transform", "error",
+                    "独立 moov 片段转换失败", serde_json::json!({"videoId":vid,"moovOffset":moov_off,"moovLength":moov_bytes.len(),"error":e}));
+                return Err(e);
+            }
+            crate::diagnostics::record("cenc", "cenc.moov.transform", "info",
+                "独立 moov 片段转换成功", serde_json::json!({"videoId":vid,"moovOffset":moov_off,"moovLength":moov_bytes.len(),"moovSha256AfterTransform":crate::diagnostics::fingerprint_bytes(&moov_bytes)}));
             Some((moov_off, moov_bytes))
         } else {
             None
         };
+        crate::diagnostics::record("media_proxy", "media.resolve.success", "info",
+            "加密媒体索引和首片已准备完成", serde_json::json!({"videoId":vid,"definition":gear.definition,"codec":gear.codec,"width":gear.width,"height":gear.height,"totalSize":total_size,"headBytes":head_bytes.len(),"indexBuilt":true,"moovSlicePrepared":need_moov_slice}));
 
         return Ok(StreamMeta {
             urls,
@@ -1171,6 +1274,28 @@ async fn resolve_stream_meta(
         });
     }
     Err("解析媒体流失败".into())
+}
+
+fn diagnostic_url_summary(raw: &str) -> serde_json::Value {
+    use serde_json::json;
+    match Url::parse(raw) {
+        Ok(u) => json!({
+            "valid": true,
+            "scheme": u.scheme(),
+            "host": u.host_str().unwrap_or(""),
+            "port": u.port(),
+            "path": u.path(),
+            "queryPresent": u.query().is_some(),
+            "queryLength": u.query().map(str::len).unwrap_or(0),
+            "queryKeys": u.query_pairs().map(|(k, _)| k.into_owned()).collect::<Vec<_>>()
+        }),
+        Err(e) => json!({
+            "valid": false,
+            "inputLength": raw.len(),
+            "inputSha256": crate::diagnostics::fingerprint_text(raw),
+            "parseError": e.to_string()
+        })
+    }
 }
 
 fn collect_gear_urls(g: &Gear) -> Vec<String> {
