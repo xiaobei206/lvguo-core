@@ -5049,7 +5049,7 @@ fn diagnostic_value_snapshot(v: &Value, key_hint: &str, depth: usize) -> Value {
     }
 }
 
-fn diagnostic_error_text(raw: &str) -> String {
+pub(crate) fn diagnostic_error_text(raw: &str) -> String {
     // 保留可用于定位的错误文本，但不把可能包含签名 URL 的 query 值写进诊断。
     if let Some(qpos) = raw.find("://") {
         if let Some(query) = raw[qpos..].find('?') {
