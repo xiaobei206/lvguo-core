@@ -92,22 +92,94 @@ fn unwrap_v1(spade: &[u8], flag: i32) -> Option<String> {
 }
 
 pub fn spade_to_key(spade_b64: &str) -> Option<[u8; 16]> {
+    spade_to_key_detailed(spade_b64).0
+}
+
+/// 诊断版材料解析：保留现有算法，只返回阶段、长度及输入指纹，不返回/记录解出的密钥。
+pub fn spade_to_key_detailed(spade_b64: &str) -> (Option<[u8; 16]>, serde_json::Value) {
+    use serde_json::json;
+
     let trimmed = spade_b64.trim();
-    let raw = STANDARD
-        .decode(trimmed)
-        .or_else(|_| STANDARD_NO_PAD.decode(trimmed.trim_end_matches('=')))
-        .ok()?;
-    let h = unwrap_v1(&raw, 0)?;
+    let fingerprint = crate::diagnostics::fingerprint_text(trimmed);
+    let mut facts = json!({
+        "inputPresent": !trimmed.is_empty(),
+        "inputLength": trimmed.len(),
+        "inputSha256": fingerprint,
+        "base64StandardOk": false,
+        "base64NoPadOk": false,
+        "decodedLength": 0,
+        "wrapperUnwrapOk": false,
+        "hexCharacterLength": 0,
+        "hexDecodeOk": false,
+        "decodedKeyLength": 0,
+        "keyLengthValid": false
+    });
+
+    if trimmed.is_empty() {
+        facts["failureStage"] = json!("empty_input");
+        crate::diagnostics::record("protected_media", "spade.key_material.parse", "error",
+            "spade_a 缺失或为空", facts.clone());
+        return (None, facts);
+    }
+
+    let raw = match STANDARD.decode(trimmed) {
+        Ok(v) => { facts["base64StandardOk"] = json!(true); v }
+        Err(_) => match STANDARD_NO_PAD.decode(trimmed.trim_end_matches('=')) {
+            Ok(v) => { facts["base64NoPadOk"] = json!(true); v }
+            Err(e) => {
+                facts["failureStage"] = json!("base64_decode");
+                facts["base64Error"] = json!(e.to_string());
+                crate::diagnostics::record("protected_media", "spade.key_material.base64_decode", "error",
+                    "spade_a 不是可识别的 Base64 编码材料", facts.clone());
+                return (None, facts);
+            }
+        }
+    };
+    facts["decodedLength"] = json!(raw.len());
+
+    let h = match unwrap_v1(&raw, 0) {
+        Some(v) => v,
+        None => {
+            facts["failureStage"] = json!("wrapper_unwrap");
+            crate::diagnostics::record("protected_media", "spade.key_material.wrapper_unwrap", "error",
+                "Base64 成功，但当前核心无法识别包装格式", facts.clone());
+            return (None, facts);
+        }
+    };
+    facts["wrapperUnwrapOk"] = json!(true);
+    facts["hexCharacterLength"] = json!(h.len());
     if h.len() != 32 {
-        return None;
+        facts["failureStage"] = json!("hex_character_length");
+        crate::diagnostics::record("protected_media", "spade.key_material.hex_length", "error",
+            "包装解析结果的十六进制字符长度不是 32", facts.clone());
+        return (None, facts);
     }
-    let bytes = hex::decode(&h).ok()?;
+
+    let bytes = match hex::decode(&h) {
+        Ok(v) => v,
+        Err(e) => {
+            facts["failureStage"] = json!("hex_decode");
+            facts["hexDecodeError"] = json!(e.to_string());
+            crate::diagnostics::record("protected_media", "spade.key_material.hex_decode", "error",
+                "包装解析结果无法按十六进制解码", facts.clone());
+            return (None, facts);
+        }
+    };
+    facts["hexDecodeOk"] = json!(true);
+    facts["decodedKeyLength"] = json!(bytes.len());
     if bytes.len() != 16 {
-        return None;
+        facts["failureStage"] = json!("decoded_key_length");
+        crate::diagnostics::record("protected_media", "spade.key_material.key_length", "error",
+            "解析结果长度不是 16 字节", facts.clone());
+        return (None, facts);
     }
+
     let mut out = [0u8; 16];
     out.copy_from_slice(&bytes);
-    Some(out)
+    facts["keyLengthValid"] = json!(true);
+    crate::diagnostics::record("protected_media", "spade.key_material.parse", "info",
+        "spade_a 包装格式识别成功（密钥内容未记录）", facts.clone());
+    (Some(out), facts)
 }
 
 #[cfg(test)]
