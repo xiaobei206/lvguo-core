@@ -4093,53 +4093,94 @@ impl Content {
     }
 
     pub async fn play(&self, vid: &str, fresh: bool) -> Result<Vec<Gear>, String> {
+        let started = Instant::now();
+        crate::diagnostics::record("lifecycle", "play.resolve.begin", "info",
+            "开始获取本集播放模型", serde_json::json!({"videoId":vid,"forceFresh":fresh,"configuredRoutes":self.cfg.routes}));
         if !is_digits(vid) {
+            crate::diagnostics::record("error", "play.resolve.validate_vid", "error",
+                "视频编号格式无效", serde_json::json!({"videoId":vid,"numericOnly":true}));
             return Err("视频编号无效".into());
         }
         if fresh {
             self.forget_play(vid);
+            crate::diagnostics::record("cache", "play.cache.invalidate", "debug",
+                "按要求清除播放模型缓存", serde_json::json!({"videoId":vid}));
         } else if let Some(CacheVal::Gears(g)) = self.get_cached(&format!("play|{vid}")) {
+            crate::diagnostics::record("cache", "play.cache.hit", "info",
+                "播放模型命中内存缓存", serde_json::json!({"videoId":vid,"gearCount":g.len(),"definitions":g.iter().map(|x|x.definition.clone()).collect::<Vec<_>>()}));
             return Ok(g);
         }
-
         let mut routes = self.cfg.routes.clone();
+        let mut previous_favorite = String::new();
         if let Some((fav, at)) = self.last_route.lock().unwrap().clone() {
+            previous_favorite = fav.clone();
             if at.elapsed() < Duration::from_secs(600) && routes.contains(&fav) {
                 routes.retain(|r| r != &fav);
                 routes.insert(0, fav);
             }
         }
-
+        crate::diagnostics::record("lifecycle", "play.route.plan", "info",
+            "已确定本次播放线路顺序", serde_json::json!({"videoId":vid,"routeOrder":routes,"previousFavoriteRoute":previous_favorite}));
         let mut failures = Vec::new();
-        for route in routes {
+        for (route_index, route) in routes.into_iter().enumerate() {
+            let route_started = Instant::now();
+            crate::diagnostics::record("lifecycle", "play.route.begin", "info",
+                "开始尝试播放线路", serde_json::json!({"videoId":vid,"route":route,"routeIndex":route_index+1}));
             let res = match route.as_str() {
                 "single" => self.play_single(vid).await,
                 "dynamic" => self.play_multi_model(vid, "player").await,
                 "legacy" => self.play_multi_model(vid, "").await,
                 "videotab" => self.play_video_tab(vid).await,
-                _ => continue,
+                _ => {
+                    crate::diagnostics::record("lifecycle", "play.route.skip", "warn",
+                        "配置中存在未知播放线路，已跳过", serde_json::json!({"videoId":vid,"route":route,"routeIndex":route_index+1}));
+                    continue;
+                }
             };
             match res {
                 Ok(env) => {
+                    crate::diagnostics::record("lifecycle", "play.route.response_shape", "info",
+                        "线路返回播放模型，进入解析阶段", serde_json::json!({"videoId":vid,"route":route,"elapsedMs":route_started.elapsed().as_millis(),"rootType":diagnostic_value_type(&env),"rootKeys":diagnostic_object_keys(&env),"dataType":diagnostic_value_type(&env["data"]),"dataKeys":diagnostic_object_keys(&env["data"])}));
                     match parse_play_gears(&self.http, &env, vid).await {
                         Ok(gears) if has_compatible_gear(&gears) => {
-                            *self.last_route.lock().unwrap() = Some((route, Instant::now()));
+                            crate::diagnostics::record("lifecycle", "play.route.success", "info",
+                                "线路获得可用播放清晰度", serde_json::json!({"videoId":vid,"route":route,"elapsedMs":route_started.elapsed().as_millis(),"gearCount":gears.len(),"selectedDefinitions":gears.iter().map(|g|g.definition.clone()).collect::<Vec<_>>()}));
+                            *self.last_route.lock().unwrap() = Some((route.clone(), Instant::now()));
                             self.put_cached(
                                 format!("play|{vid}"),
                                 CacheVal::Gears(gears.clone()),
                                 Duration::from_secs(60),
                             );
+                            crate::diagnostics::record("cache", "play.cache.store", "debug",
+                                "已缓存本次解析成功的播放模型", serde_json::json!({"videoId":vid,"route":route,"gearCount":gears.len(),"ttlSeconds":60}));
+                            crate::diagnostics::record("lifecycle", "play.resolve.success", "info",
+                                "播放模型解析完成", serde_json::json!({"videoId":vid,"elapsedMs":started.elapsed().as_millis(),"route":route,"gearCount":gears.len()}));
                             return Ok(gears);
                         }
-                        Ok(_) => failures.push(format!("{route}: 清晰度筛选：无兼容源")),
-                        Err(e) => failures.push(format!("{route}: 模型解析：{e}")),
+                        Ok(gears) => {
+                            let detail = format!("{route}: 清晰度筛选：无兼容源");
+                            crate::diagnostics::record("model", "play.route.no_compatible_gear", "error",
+                                "该线路解析出候选，但兼容性筛选未通过", serde_json::json!({"videoId":vid,"route":route,"candidateCount":gears.len(),"candidates":gears.iter().map(|g|serde_json::json!({"definition":g.definition,"codec":g.codec,"width":g.width,"height":g.height,"encrypted":g.encrypted,"hasSpadeA":!g.spade_a.is_empty()})).collect::<Vec<_>>(),"elapsedMs":route_started.elapsed().as_millis()}));
+                            failures.push(detail);
+                        }
+                        Err(e) => {
+                            crate::diagnostics::record("model", "play.route.parse_error", "error",
+                                "播放模型解析失败，继续尝试下一线路", serde_json::json!({"videoId":vid,"route":route,"error":e,"elapsedMs":route_started.elapsed().as_millis()}));
+                            failures.push(format!("{route}: 模型解析：{e}"));
+                        }
                     }
                 }
-                Err(e) => failures.push(format!("{route}: {e}")),
+                Err(e) => {
+                    crate::diagnostics::record("lifecycle", "play.route.error", "error",
+                        "播放线路调用失败", serde_json::json!({"videoId":vid,"route":route,"error":e,"elapsedMs":route_started.elapsed().as_millis()}));
+                    failures.push(format!("{route}: {e}"));
+                }
             }
         }
-
-        Err(if failures.is_empty() { "没有已配置的可识别播放线路".into() } else { failures.join("；") })
+        let detail = if failures.is_empty() { "没有已配置的可识别播放线路".to_string() } else { failures.join("；") };
+        crate::diagnostics::record("error", "play.resolve.failed", "error",
+            "所有播放线路均未获得可用模型", serde_json::json!({"videoId":vid,"elapsedMs":started.elapsed().as_millis(),"failures":failures}));
+        Err(detail)
     }
 
     async fn play_single(&self, vid: &str) -> Result<Value, String> {
@@ -4807,6 +4848,65 @@ fn playback_error_code_redacts_untrusted_values() {
     assert_eq!(playback_error_code(&serde_json::json!("-23")), "-23");
     assert_eq!(playback_error_code(&serde_json::json!(403)), "403");
     assert_eq!(playback_error_code(&serde_json::json!("secret-url")), "非数值");
+}
+
+fn diagnostic_value_type(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+fn diagnostic_object_keys(v: &Value) -> Vec<String> {
+    v.as_object().map(|m| m.keys().cloned().collect()).unwrap_or_default()
+}
+
+fn diagnostic_value_shape(v: &Value) -> Value {
+    use serde_json::json;
+    let mut shape = json!({"type":diagnostic_value_type(v)});
+    match v {
+        Value::Object(m) => {
+            shape["keyCount"] = json!(m.len());
+            shape["keys"] = json!(m.keys().collect::<Vec<_>>());
+        }
+        Value::Array(a) => {
+            shape["length"] = json!(a.len());
+            shape["elementTypes"] = json!(a.iter().take(24).map(diagnostic_value_type).collect::<Vec<_>>());
+        }
+        Value::String(s) => {
+            shape["length"] = json!(s.len());
+            shape["sha256"] = json!(crate::diagnostics::fingerprint_text(s));
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+    shape
+}
+
+fn diagnostic_endpoint_summary(raw: &str) -> Value {
+    use serde_json::json;
+    match url::Url::parse(raw) {
+        Ok(u) => json!({
+            "scheme":u.scheme(),"host":u.host_str().unwrap_or(""),"port":u.port(),
+            "path":u.path(),"queryPresent":u.query().is_some(),
+            "queryLength":u.query().map(str::len).unwrap_or(0),
+            "queryKeys":u.query_pairs().map(|(k,_)|k.into_owned()).collect::<Vec<_>>()
+        }),
+        Err(e) => json!({"configuredLength":raw.len(),"configuredSha256":crate::diagnostics::fingerprint_text(raw),"absoluteUrl":false,"parseError":e.to_string()}),
+    }
+}
+
+fn diagnostic_profile(profile: &DeviceProfile) -> Value {
+    serde_json::json!({
+        "versionCode":profile.version_code,"versionName":profile.version_name,
+        "deviceBrand":profile.device_brand,"deviceManufacturer":profile.device_manufacturer,
+        "deviceType":profile.device_type,"osVersion":profile.os_version,"osApi":profile.os_api,
+        "channel":profile.channel,"resolution":profile.resolution,"dpi":profile.dpi,
+        "romVersion":profile.rom_version,"userAgent":profile.ua
+    })
 }
 
 async fn parse_play_gears(http: &Client, response: &Value, vid: &str) -> Result<Vec<Gear>, String> {
