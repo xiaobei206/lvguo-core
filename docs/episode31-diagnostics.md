@@ -22,6 +22,18 @@
 
 事件只缓存在 Core 进程内存，最多 20,000 条；关闭 Core 后会清空。导出由用户主动触发。诊断详细记录结构、完整错误文本、字段路径、长度、状态与指纹，但不会写出登录凭证、Cookie、Token、签名参数值或原始解密密钥。
 
+
+## Windows 虚拟机本地构建（不依赖 GitHub Actions）
+
+前置环境：Windows x64、Rust stable（含 `rustup` / `cargo`）、Visual Studio 2022 Build Tools 的 “Desktop development with C++” 工作负载与 Windows SDK。请从仓库根目录在 PowerShell 执行：
+
+```powershell
+Set-ExecutionPolicy -Scope Process Bypass
+.\scripts\build-episode31-debug.ps1
+```
+
+脚本会执行 `cargo build --workspace --release --target x86_64-pc-windows-msvc`，并把 `lvguo-pc.exe` 与配套 `lvguo_core.dll` 放入 `out\episode31-debug\LvguoPC\`。首次构建需要 Cargo 下载依赖。它不会安装/覆盖正式版，也不会创建 Release。
+
 ## 当前诊断目的
 
 先确认绿果成功播放时在哪一步取得可用播放模型、受保护媒体元数据被识别、CENC 索引构建和首帧输出成功；再与开心果同一集的失败日志对照，定位两个实现首次出现不同的阶段。诊断本身不改动播放/解密算法。
