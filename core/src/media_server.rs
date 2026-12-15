@@ -938,28 +938,44 @@ async fn open_range_stream(
         {
             Ok(Ok(resp)) => {
                 let code = resp.status().as_u16();
+                let headers = resp.headers();
+                let content_length = headers.get(reqwest::header::CONTENT_LENGTH).and_then(|v|v.to_str().ok()).map(str::to_string);
+                let content_range = headers.get(reqwest::header::CONTENT_RANGE).and_then(|v|v.to_str().ok()).map(str::to_string);
+                let content_type = headers.get(reqwest::header::CONTENT_TYPE).and_then(|v|v.to_str().ok()).map(str::to_string);
+                let accept_ranges = headers.get(reqwest::header::ACCEPT_RANGES).and_then(|v|v.to_str().ok()).map(str::to_string);
+                let elapsed_ms = t0.elapsed().as_millis();
+                crate::diagnostics::record("request", "media.upstream.range.response", if resp.status().is_success() {"info"} else {"warn"},
+                    "上游媒体 Range 响应已接收", serde_json::json!({
+                        "url":diagnostic_url_summary(url),"requestedRange":range_val,"httpStatus":code,
+                        "contentLength":content_length,"contentRange":content_range,"contentType":content_type,
+                        "acceptRanges":accept_ranges,"elapsedMs":elapsed_ms
+                    }));
                 if matches!(code, 401 | 403 | 410) {
                     need_refresh = true;
                     last_err = format!("上游返回 HTTP {code}");
+                    crate::diagnostics::record("request", "media.upstream.range.refresh_required", "warn",
+                        "上游要求刷新播放模型或 URL", serde_json::json!({"url":diagnostic_url_summary(url),"httpStatus":code,"requestedRange":range_val,"elapsedMs":elapsed_ms}));
                     continue;
                 }
                 if !resp.status().is_success() {
-                    if code >= 500 {
-                        record_cdn_fail(url);
-                    }
+                    if code >= 500 { record_cdn_fail(url); }
                     last_err = format!("上游返回 HTTP {code}");
                     continue;
                 }
-                record_cdn_ok(url, t0.elapsed().as_millis() as u64);
+                record_cdn_ok(url, elapsed_ms as u64);
                 return Ok(resp);
             }
             Ok(Err(e)) => {
                 record_cdn_fail(url);
                 last_err = format!("请求媒体流失败: {e}");
+                crate::diagnostics::record("request", "media.upstream.range.error", "warn",
+                    "上游媒体 Range 请求失败", serde_json::json!({"url":diagnostic_url_summary(url),"requestedRange":range_val,"error":e.to_string(),"elapsedMs":t0.elapsed().as_millis()}));
             }
             Err(_) => {
                 record_cdn_fail(url);
                 last_err = "请求媒体流响应超时".to_string();
+                crate::diagnostics::record("request", "media.upstream.range.timeout", "warn",
+                    "上游媒体 Range 请求超时", serde_json::json!({"url":diagnostic_url_summary(url),"requestedRange":range_val,"timeoutMs":15000,"elapsedMs":t0.elapsed().as_millis()}));
             }
         }
     }
@@ -1026,26 +1042,30 @@ async fn get_or_resolve_meta(
     http: &Client,
     cache: &Arc<Mutex<MetaCache>>,
 ) -> Result<Arc<StreamMeta>, String> {
+    let meta_started = Instant::now();
     let cache_key = format!("{vid}|{}", if quality.is_empty() { "auto" } else { quality });
     loop {
         let wait_rx = {
             let mut guard = cache.lock().await;
             if let Some(hit) = guard.get(&cache_key) {
+                crate::diagnostics::record("cache", "media.meta_cache.hit", "debug",
+                    "媒体流元数据命中缓存", serde_json::json!({"videoId":vid,"quality":quality,"totalSize":hit.total_size,"headBytes":hit.head_bytes.len(),"cencIndexPresent":hit.index.is_some(),"moovSlicePresent":hit.moov_slice.is_some()}));
                 return Ok(hit);
             }
             if let Some(tx) = guard.inflight.get(&cache_key) {
+                crate::diagnostics::record("cache", "media.meta_cache.wait", "debug",
+                    "相同媒体元数据正在并发解析，当前请求等待共享结果", serde_json::json!({"videoId":vid,"quality":quality}));
                 Some(tx.subscribe())
             } else {
                 let (tx, _rx) = watch::channel(false);
                 guard.inflight.insert(cache_key.clone(), tx);
+                crate::diagnostics::record("cache", "media.meta_cache.miss", "debug",
+                    "媒体流元数据缓存未命中，开始新解析", serde_json::json!({"videoId":vid,"quality":quality}));
                 None
             }
         };
-
         if let Some(mut rx) = wait_rx {
-            if !*rx.borrow_and_update() {
-                let _ = rx.changed().await;
-            }
+            if !*rx.borrow_and_update() { let _ = rx.changed().await; }
             continue;
         }
         break;
@@ -1056,11 +1076,17 @@ async fn get_or_resolve_meta(
     let tx = guard.inflight.remove(&cache_key);
     let out = match res {
         Ok(meta) => {
+            crate::diagnostics::record("cache", "media.meta_cache.resolve_success", "debug",
+                "媒体流元数据解析成功并进入缓存", serde_json::json!({"videoId":vid,"quality":quality,"totalSize":meta.total_size,"headBytes":meta.head_bytes.len(),"cencIndexPresent":meta.index.is_some(),"moovSlicePresent":meta.moov_slice.is_some(),"elapsedMs":meta_started.elapsed().as_millis()}));
             let arc = Arc::new(meta);
             guard.put(cache_key, arc.clone());
             Ok(arc)
         }
-        Err(e) => Err(e),
+        Err(e) => {
+            crate::diagnostics::record("cache", "media.meta_cache.resolve_error", "error",
+                "媒体流元数据解析失败，未写入缓存", serde_json::json!({"videoId":vid,"quality":quality,"error":e,"elapsedMs":meta_started.elapsed().as_millis()}));
+            Err(e)
+        }
     };
     drop(guard);
     if let Some(tx) = tx {
