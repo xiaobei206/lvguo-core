@@ -969,7 +969,7 @@ async fn open_range_stream(
                 record_cdn_fail(url);
                 last_err = format!("请求媒体流失败: {e}");
                 crate::diagnostics::record("request", "media.upstream.range.error", "warn",
-                    "上游媒体 Range 请求失败", serde_json::json!({"url":diagnostic_url_summary(url),"requestedRange":range_val,"error":e.to_string(),"elapsedMs":t0.elapsed().as_millis()}));
+                    "上游媒体 Range 请求失败", serde_json::json!({"url":diagnostic_url_summary(url),"requestedRange":range_val,"error":crate::upstream::content::diagnostic_error_text(&e.to_string()),"elapsedMs":t0.elapsed().as_millis()}));
             }
             Err(_) => {
                 record_cdn_fail(url);
