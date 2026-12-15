@@ -4165,14 +4165,14 @@ impl Content {
                         }
                         Err(e) => {
                             crate::diagnostics::record("model", "play.route.parse_error", "error",
-                                "播放模型解析失败，继续尝试下一线路", serde_json::json!({"videoId":vid,"route":route,"error":e,"elapsedMs":route_started.elapsed().as_millis()}));
+                                "播放模型解析失败，继续尝试下一线路", serde_json::json!({"videoId":vid,"route":route,"error":diagnostic_error_text(&e),"elapsedMs":route_started.elapsed().as_millis()}));
                             failures.push(format!("{route}: 模型解析：{e}"));
                         }
                     }
                 }
                 Err(e) => {
                     crate::diagnostics::record("lifecycle", "play.route.error", "error",
-                        "播放线路调用失败", serde_json::json!({"videoId":vid,"route":route,"error":e,"elapsedMs":route_started.elapsed().as_millis()}));
+                        "播放线路调用失败", serde_json::json!({"videoId":vid,"route":route,"error":diagnostic_error_text(&e),"elapsedMs":route_started.elapsed().as_millis()}));
                     failures.push(format!("{route}: {e}"));
                 }
             }
@@ -4207,7 +4207,7 @@ impl Content {
             let signer = PlaybackSigner::new(&d.device_id, &profile.version_name).map_err(|_| "签名器初始化失败")?;
             let signed = signer.sign_mobile_v5(&endpoint, &p, Some(&gz_bytes), now_ms(), None).map_err(|e| {
                 crate::diagnostics::record("request", "playback.single.sign", "error", "单集播放请求签名失败",
-                    serde_json::json!({"videoId":vid,"attempt":attempt+1,"endpoint":diagnostic_endpoint_summary(&endpoint),"profile":diagnostic_profile(profile),"error":e.to_string()}));
+                    serde_json::json!({"videoId":vid,"attempt":attempt+1,"endpoint":diagnostic_endpoint_summary(&endpoint),"profile":diagnostic_profile(profile),"error":diagnostic_error_text(&e.to_string())}));
                 "请求签名失败"
             })?;
             crate::diagnostics::record("identity", "playback.identity.profile", "info",
@@ -4231,8 +4231,8 @@ impl Content {
                 Ok(v) => v,
                 Err(e) => {
                     crate::diagnostics::record("request", "playback.single.response", "error", "单集播放 HTTP 请求失败",
-                        serde_json::json!({"videoId":vid,"attempt":attempt+1,"method":"POST","endpoint":diagnostic_endpoint_summary(&endpoint),"error":e.to_string(),"elapsedMs":req_started.elapsed().as_millis()}));
-                    return Err(format!("网络请求失败: {e}"));
+                        serde_json::json!({"videoId":vid,"attempt":attempt+1,"method":"POST","endpoint":diagnostic_endpoint_summary(&endpoint),"error":diagnostic_error_text(&e.to_string()),"elapsedMs":req_started.elapsed().as_millis()}));
+                    return Err("网络请求失败".to_string());
                 }
             };
             crate::diagnostics::record("request", "playback.single.response", if r.status==200 {"info"} else {"error"},
@@ -4459,8 +4459,8 @@ impl Content {
                 Ok(v) => v,
                 Err(e) => {
                     crate::diagnostics::record("request", "playback.videotab.response", "error", "video_tab HTTP 请求失败",
-                        serde_json::json!({"videoId":vid,"attempt":attempt+1,"method":"GET","endpoint":diagnostic_endpoint_summary(endpoint),"error":e.to_string(),"elapsedMs":req_started.elapsed().as_millis()}));
-                    return Err(format!("网络请求失败: {e}"));
+                        serde_json::json!({"videoId":vid,"attempt":attempt+1,"method":"GET","endpoint":diagnostic_endpoint_summary(endpoint),"error":diagnostic_error_text(&e.to_string()),"elapsedMs":req_started.elapsed().as_millis()}));
+                    return Err("网络请求失败".to_string());
                 }
             };
             crate::diagnostics::record("request", "playback.videotab.response", if r.status==200 {"info"} else {"error"},
